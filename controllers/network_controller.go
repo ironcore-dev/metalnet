@@ -317,10 +317,16 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	}
 
 	// A failed replay or its cleanup can leave a desired peering present in
-	// both spec and cache. Its set difference alone therefore cannot trigger
-	// another attempt. Pending replay persists in the Network status across
-	// reconciles; removed peers are excluded so cleanup remains authoritative.
+	// both spec and cache. A failed status patch cannot be the only record
+	// of this pending work, so the reconciler also retains it in memory.
 	retry := peeringsToRetry(specPeerVnis, missing, networkPeeringState)
+	for peeredVNI := range r.MetalnetCache.GetPendingPeeredVNIs(vni) {
+		if specPeerVnis.Has(peeredVNI) {
+			retry.Insert(peeredVNI)
+			continue
+		}
+		r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
+	}
 
 	var errs []error
 
@@ -365,6 +371,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
+			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
 			// A remote VNI can be imported by more than one local VNI. Keep
 			// its subscription while any other local peering still needs it.
 			if !peeredVniAvail.Spec.InUse && !r.MetalnetCache.IsVniPeered(peeredVNI) {
@@ -397,6 +404,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			if !ownVniAvail {
 				break
 			}
+			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, true)
 			networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStatePending
 			log.V(1).Info("Checking the existence of the peeredVNI in dp-service (added)", "peeredVNI", peeredVNI)
 			peeredVniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
@@ -445,6 +453,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				continue
 			}
 
+			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
 			networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateReady
 		}
 	}
@@ -461,6 +470,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	if err := r.patchStatus(ctx, network, func() {
 		network.Status.Peerings = newStatusPeerings
 	}); err != nil {
+		log.Error(err, "Failed to patch network peerings status", "vni", vni)
 		errs = append(errs, fmt.Errorf("error patching network peerings status: %w", err))
 	}
 
@@ -482,6 +492,7 @@ func (r *NetworkReconciler) patchStatus(ctx context.Context, network *metalnetv1
 }
 
 func (r *NetworkReconciler) deletePeeredVNIs(ctx context.Context, log logr.Logger, vni uint32) error {
+	r.MetalnetCache.ClearPendingPeeredVNIs(vni)
 
 	// the ok flag is ignored because an empty set is returned if the VNI doesn't exist, and the loop below is skipped
 	mbPeerVnis, _ := r.MetalnetCache.GetPeerVnis(vni)
