@@ -270,8 +270,9 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			if ok {
 				if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
 					addRoute = false
+					advertised := dest.Prefix.Masked()
 					for _, p := range allowed {
-						if p.Contains(dest.Prefix.Addr()) {
+						if p.Contains(advertised.Addr()) && p.Bits() <= advertised.Bits() {
 							addRoute = true
 							break
 						}
