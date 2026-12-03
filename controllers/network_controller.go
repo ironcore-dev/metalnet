@@ -325,7 +325,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			retry.Insert(peeredVNI)
 			continue
 		}
-		r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
+		missing.Insert(peeredVNI)
 	}
 
 	var errs []error
