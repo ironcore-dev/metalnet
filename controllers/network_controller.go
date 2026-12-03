@@ -330,19 +330,28 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 
 	var errs []error
 
+	// When the local VNI has no interface on this node, the cache cannot
+	// stay valid: its route table may be gone and anything we imported is
+	// already lost. Purge every cached peering here, regardless of which
+	// branch below runs. Each purge is marked replay-pending so the next
+	// reconcile that sees the VNI available re-installs the peerings.
+	if !ownVniAvail {
+		for _, peeredVNI := range mbPeerVnis.UnsortedList() {
+			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, true)
+			if err := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI); err != nil {
+				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
+				continue
+			}
+			delete(networkPeeringState, peeredVNI)
+		}
+	}
+
 	if missing.Len() == 0 && added.Len() == 0 && retry.Len() == 0 {
 		if mbPeerVnis.Len() == 0 {
-			return nil
-		}
-
-		for _, peeredVNI := range mbPeerVnis.UnsortedList() {
-			if !ownVniAvail {
-				if err := r.MetalnetCache.RemoveVniFromPeerVnis(vni, peeredVNI); err != nil {
-					errs = append(errs, err)
-					continue
-				}
-				delete(networkPeeringState, peeredVNI)
+			if err := errors.Join(errs...); err != nil {
+				return fmt.Errorf("error removing vnis from peer vnis: %w", err)
 			}
+			return nil
 		}
 
 		if err := errors.Join(errs...); err != nil {
