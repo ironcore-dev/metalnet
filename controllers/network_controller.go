@@ -395,7 +395,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 		// processing idempotent and prevents duplicate subscription/replay.
 		for _, peeredVNI := range added.Union(retry).UnsortedList() {
 			if !ownVniAvail {
-				return nil
+				break
 			}
 			networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStatePending
 			log.V(1).Info("Checking the existence of the peeredVNI in dp-service (added)", "peeredVNI", peeredVNI)
