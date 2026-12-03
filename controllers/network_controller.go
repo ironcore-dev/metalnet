@@ -361,7 +361,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			// withdrawal (the reverse lookup no longer includes vni after
 			// we clear the cache entry below), so routes we mirrored into
 			// vni would leak.
-			if err := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI, ownVniAvail); err != nil {
+			if err := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI); err != nil {
 				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
@@ -438,7 +438,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				// Best-effort route cleanup BEFORE discarding the cache entry.
 				// A partial replay may have installed some routes into vni's
 				// table with next-hop vni = peeredVNI.
-				if cuErr := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI, true); cuErr != nil {
+				if cuErr := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI); cuErr != nil {
 					errs = append(errs, fmt.Errorf("failed to clean up partial peered routes for vni %d via %d: %w", vni, peeredVNI, cuErr))
 					continue
 				}
