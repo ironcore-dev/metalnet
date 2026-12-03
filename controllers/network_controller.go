@@ -365,7 +365,9 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
-			if !peeredVniAvail.Spec.InUse {
+			// A remote VNI can be imported by more than one local VNI. Keep
+			// its subscription while any other local peering still needs it.
+			if !peeredVniAvail.Spec.InUse && !r.MetalnetCache.IsVniPeered(peeredVNI) {
 				if err := r.unsubscribeIfSubscribed(ctx, peeredVNI); err != nil {
 					errs = append(errs, err)
 					continue
