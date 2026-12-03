@@ -292,8 +292,8 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			)
 			if err != nil {
 				errStrs = append(errStrs, fmt.Sprintf(
-					"error listing local vni %d routes before withdrawal: %v",
-					localVNI, err,
+					"error listing local vni %d routes; cannot remove peering route %s via remote vni %d, next hop %s: %v",
+					localVNI, dest.Prefix, vni, hop.TargetAddress, err,
 				))
 				continue
 			}
