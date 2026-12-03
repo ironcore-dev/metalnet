@@ -503,31 +503,56 @@ func (r *NetworkReconciler) patchStatus(ctx context.Context, network *metalnetv1
 }
 
 func (r *NetworkReconciler) deletePeeredVNIs(ctx context.Context, log logr.Logger, vni uint32) error {
-	r.MetalnetCache.ClearPendingPeeredVNIs(vni)
-
 	// the ok flag is ignored because an empty set is returned if the VNI doesn't exist, and the loop below is skipped
 	mbPeerVnis, _ := r.MetalnetCache.GetPeerVnis(vni)
 
-	for _, peeredVNI := range mbPeerVnis.UnsortedList() {
+	// Pending records can outlive the cache (add rolled back after setup
+	// failure). Include them so subscription/status cleanup still happens
+	// for peers that are not in the cache anymore.
+	peersToCleanup := sets.New[uint32]()
+	for peeredVNI := range mbPeerVnis {
+		peersToCleanup.Insert(peeredVNI)
+	}
+	for peeredVNI := range r.MetalnetCache.GetPendingPeeredVNIs(vni) {
+		peersToCleanup.Insert(peeredVNI)
+	}
+
+	var errs []error
+	for _, peeredVNI := range peersToCleanup.UnsortedList() {
+		// Flag the peer as pending BEFORE removing it from the cache, so a
+		// failure of any later step still leaves a record for the next
+		// reconcile to retry.
+		r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, true)
 		if err := r.MetalnetCache.RemoveVniFromPeerVnis(vni, peeredVNI); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		log.V(1).Info("Checking existence of the ", "peered VNI", peeredVNI)
 		vniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if !vniAvail.Spec.InUse {
-			if err := r.unsubscribeIfSubscribed(ctx, peeredVNI); err != nil {
-				return err
+			// A remote VNI can be imported by more than one local VNI. Keep
+			// its subscription while any other local peering still needs it.
+			if !r.MetalnetCache.IsVniPeered(peeredVNI) {
+				if err := r.unsubscribeIfSubscribed(ctx, peeredVNI); err != nil {
+					errs = append(errs, err)
+					continue
+				}
 			}
 		} else {
 			if err := r.MetalnetMBClient.CleanupNotPeeredRoutes(peeredVNI); err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 		}
+		// Clear the pending record only after all removal operations have
+		// succeeded, so a failure keeps the next reconcile retrying.
+		r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *NetworkReconciler) recycleVNISubscription(ctx context.Context, vni uint32) error {
