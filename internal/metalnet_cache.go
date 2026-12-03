@@ -13,11 +13,12 @@ import (
 )
 
 type MetalnetCache struct {
-	lbServerMap    map[uint32]map[string]types.UID
-	peeredPrefixes map[uint32]map[uint32][]netip.Prefix
-	peeredVnis     map[uint32]sets.Set[uint32]
-	mtxPeeredVnis  sync.RWMutex
-	log            *logr.Logger
+	lbServerMap     map[uint32]map[string]types.UID
+	peeredPrefixes  map[uint32]map[uint32][]netip.Prefix
+	peeredVnis      map[uint32]sets.Set[uint32]
+	mtxPeeredVnis   sync.RWMutex
+	mtxPeeredPrefix sync.RWMutex
+	log             *logr.Logger
 }
 
 func NewMetalnetCache(log *logr.Logger) *MetalnetCache {
@@ -30,10 +31,14 @@ func NewMetalnetCache(log *logr.Logger) *MetalnetCache {
 }
 
 func (c *MetalnetCache) SetPeeredPrefixes(vni uint32, peeredPrefixes map[uint32][]netip.Prefix) {
+	c.mtxPeeredPrefix.Lock()
+	defer c.mtxPeeredPrefix.Unlock()
 	c.peeredPrefixes[vni] = peeredPrefixes
 }
 
 func (c *MetalnetCache) GetPeeredPrefixes(vni uint32) (map[uint32][]netip.Prefix, bool) {
+	c.mtxPeeredPrefix.RLock()
+	defer c.mtxPeeredPrefix.RUnlock()
 	prefixes, ok := c.peeredPrefixes[vni]
 	if !ok {
 		return nil, false

@@ -263,22 +263,21 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			continue
 		}
 
-		// Prefix filter — honor peeredPrefixes if set for this localVNI.
-		peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
-		addRoute := true
-		if ok {
-			if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
-				addRoute = false
-				for _, p := range allowed {
-					if p.Contains(dest.Prefix.Addr()) {
-						addRoute = true
-						break
+		if add {
+			// Prefix policy applies to additions only, not withdrawals.
+			peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
+			addRoute := true
+			if ok {
+				if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
+					addRoute = false
+					for _, p := range allowed {
+						if p.Contains(dest.Prefix.Addr()) {
+							addRoute = true
+							break
+						}
 					}
 				}
 			}
-		}
-
-		if add {
 			if addRoute {
 				if err := c.addLocalRoute(vni, mb.VNI(localVNI), dest, hop); err != nil {
 					errStrs = append(errStrs, err.Error())
