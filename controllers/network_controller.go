@@ -380,7 +380,6 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
-			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
 			// A remote VNI can be imported by more than one local VNI. Keep
 			// its subscription while any other local peering still needs it.
 			if !peeredVniAvail.Spec.InUse && !r.MetalnetCache.IsVniPeered(peeredVNI) {
@@ -405,6 +404,9 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			}
 
 			delete(networkPeeringState, peeredVNI)
+			// Subscription and route cleanup must succeed before the cleanup
+			// record is forgotten, so any failure remains retryable.
+			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
 		}
 
 		// Union, rather than reactivating retries as new peers, keeps this
