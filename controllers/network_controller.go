@@ -86,23 +86,60 @@ func (r *NetworkReconciler) delete(ctx context.Context, log logr.Logger, network
 
 	vni := uint32(network.Spec.ID)
 
-	log.V(1).Info("Unsubscribing from metalbond if not subscribed")
-	if err := r.unsubscribeIfSubscribed(ctx, vni); err != nil {
-		return ctrl.Result{}, err
-	}
-	log.V(1).Info("Unsubscribed from metalbond if subscribed")
-
 	log.V(1).Info("Deleting default route if exists")
 	if err := r.deleteDefaultRouteIfExists(ctx, vni); err != nil {
 		return ctrl.Result{}, err
 	}
 	log.V(1).Info("Deleted default route if existed")
 
+	// Other local VNIs on this node may import routes from `vni` (the
+	// peering is per local VNI, but the metalbond subscription is per
+	// (client, vni) and therefore shared). Clean up each importer's
+	// imported routes BEFORE unsubscribing: once we unsubscribe, we can
+	// no longer see withdrawals from `vni`, and any leftover routes in
+	// the importer's dpdk table would be unreachable stale state.
+	peeringLocalVnis := r.MetalnetCache.GetPeeringVnis(vni)
+	for _, localVNI := range peeringLocalVnis.UnsortedList() {
+		if err := r.MetalnetMBClient.CleanupPeeringPair(localVNI, vni); err != nil {
+			return ctrl.Result{}, fmt.Errorf("error cleaning peering pair %d -> %d: %w", localVNI, vni, err)
+		}
+		// Reflect the import loss in the importer's status. The importer's
+		// spec may still list `vni` as a peer, so the peering is not gone —
+		// it is unapplied until `vni` is recreated and the importer
+		// reconciles. Pending is the matching lifecycle state.
+		networkList := &metalnetv1alpha1.NetworkList{}
+		if err := r.List(ctx, networkList); err != nil {
+			return ctrl.Result{}, fmt.Errorf("error listing networks for status update of %d: %w", localVNI, err)
+		}
+		for i := range networkList.Items {
+			importer := &networkList.Items[i]
+			if uint32(importer.Spec.ID) != localVNI {
+				continue
+			}
+			if err := r.patchStatus(ctx, importer, func() {
+				for j := range importer.Status.Peerings {
+					if uint32(importer.Status.Peerings[j].ID) == vni &&
+						importer.Status.Peerings[j].State == metalnetv1alpha1.NetworkPeeringStateReady {
+						importer.Status.Peerings[j].State = metalnetv1alpha1.NetworkPeeringStatePending
+					}
+				}
+			}); err != nil {
+				return ctrl.Result{}, fmt.Errorf("error patching importer %d status for lost peer %d: %w", localVNI, vni, err)
+			}
+		}
+	}
+
 	log.V(1).Info("Deleting peered VNIs")
 	if err := r.deletePeeredVNIs(ctx, log, vni); err != nil {
 		return ctrl.Result{}, err
 	}
 	log.V(1).Info("Deleted peered VNIs")
+
+	log.V(1).Info("Unsubscribing from metalbond if not subscribed")
+	if err := r.unsubscribeIfSubscribed(ctx, vni); err != nil {
+		return ctrl.Result{}, err
+	}
+	log.V(1).Info("Unsubscribed from metalbond if subscribed")
 
 	log.V(1).Info("Cleanup done, removing finalizer")
 	if err := clientutils.PatchRemoveFinalizer(ctx, r.Client, network, r.networkFinalizer()); err != nil {
