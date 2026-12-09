@@ -21,7 +21,9 @@ import (
 
 	dpdkerrors "github.com/ironcore-dev/dpservice/go/dpservice-go/errors"
 	dpdk "github.com/ironcore-dev/dpservice/go/dpservice-go/proto"
+	mb "github.com/ironcore-dev/metalbond"
 	metalnetv1alpha1 "github.com/ironcore-dev/metalnet/api/v1alpha1"
+	"github.com/ironcore-dev/metalnet/metalbond"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -2097,11 +2099,26 @@ var _ = Describe("Negative cases", Label("negative"), func() {
 func networkReconcile(ctx context.Context, network metalnetv1alpha1.Network) error {
 	// error location will always be in the spec that called the helper, and not the helper itself
 	GinkgoHelper()
+	return networkReconcileWithRouteUtil(ctx, network, metalbondRouteUtil)
+}
+
+type replayTrackingRouteUtil struct {
+	metalbond.RouteUtil
+	replayedVnis []mb.VNI
+}
+
+func (r *replayTrackingRouteUtil) GetRoutesForVni(ctx context.Context, vni mb.VNI) error {
+	r.replayedVnis = append(r.replayedVnis, vni)
+	return r.RouteUtil.GetRoutesForVni(ctx, vni)
+}
+
+func networkReconcileWithRouteUtil(ctx context.Context, network metalnetv1alpha1.Network, routeUtil metalbond.RouteUtil) error {
+	GinkgoHelper()
 
 	reconciler := &NetworkReconciler{
 		Client:            k8sClient,
 		DPDK:              dpdkClient,
-		RouteUtil:         metalbondRouteUtil,
+		RouteUtil:         routeUtil,
 		MetalnetCache:     metalnetCache,
 		MetalnetMBClient:  metalnetMBClient,
 		DefaultRouterAddr: &defaultRouterAddr,
