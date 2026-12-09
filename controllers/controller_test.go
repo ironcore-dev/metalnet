@@ -337,6 +337,46 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 			}
 		})
 
+		It("should not error when the local VNI has no dpdk route table yet", func() {
+			// HandlePeeringRoutes receives UPDATEs announced on the PEER vni
+			// and reverse-looks up which local vnis declared a peering with
+			// it. For each such local vni, it gates on GetVni(localVNI).InUse
+			// and silently skips when the local vni's dpdk route table is
+			// not yet allocated (no local interface). Driving this path
+			// directly must short-circuit cleanly without surfacing an error.
+
+			const localVNI uint32 = 900
+			const peerVNI mb.VNI = 901
+
+			By("confirming the local VNI has no dpdk table")
+			vniAvail, err := dpdkClient.GetVni(ctx, localVNI, uint8(dpdk.VniType_VNI_IPV4))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vniAvail.Spec.InUse).To(BeFalse())
+
+			By("seeding the cache: local 900 peers with 901")
+			Expect(metalnetCache.AddVniToPeerVnis(localVNI, uint32(peerVNI))).To(Succeed())
+			DeferCleanup(func() {
+				Expect(metalnetCache.RemoveVniFromPeerVnis(localVNI, uint32(peerVNI))).To(Succeed())
+			})
+
+			By("simulating a peered-route UPDATE on the peer vni before any local interface exists")
+			dest := mb.Destination{
+				IPVersion: mb.IPV4,
+				Prefix:    netip.MustParsePrefix("10.99.0.0/24"),
+			}
+			hop := mb.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     uint32(peerVNI),
+				Type:          mbproto.NextHopType_STANDARD,
+			}
+			Expect(metalnetMBClient.HandlePeeringRoutes(peerVNI, dest, hop, true)).To(Succeed())
+
+			By("re-asserting the local VNI is still not materialized in dpdk")
+			vniAvail, err = dpdkClient.GetVni(ctx, localVNI, uint8(dpdk.VniType_VNI_IPV4))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vniAvail.Spec.InUse).To(BeFalse())
+		})
+
 	})
 
 	Context("When deleting a Network", Ordered, func() {
