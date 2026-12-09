@@ -263,6 +263,25 @@ func (r *NetworkReconciler) setDifference(s1, s2 sets.Set[uint32]) sets.Set[uint
 	return diff
 }
 
+// peeringsToRetry returns peers that need re-adding: their status is Error
+// (last attempt failed), spec still asks for them, and they are not already
+// in `missing` (where the removal path handles them instead).
+func peeringsToRetry(
+	specPeerVnis, missing sets.Set[uint32],
+	networkPeeringState map[uint32]metalnetv1alpha1.NetworkPeeringState,
+) sets.Set[uint32] {
+	retry := sets.New[uint32]()
+	for peeredVNI, state := range networkPeeringState {
+		if state != metalnetv1alpha1.NetworkPeeringStateError ||
+			!specPeerVnis.Has(peeredVNI) ||
+			missing.Has(peeredVNI) {
+			continue
+		}
+		retry.Insert(peeredVNI)
+	}
+	return retry
+}
+
 func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Logger, network *metalnetv1alpha1.Network, vni uint32, ownVniAvail bool) error {
 	log.V(1).Info("reconcilePeeredVNIs", "vni", vni, "ownVniAvail", ownVniAvail)
 
@@ -297,9 +316,15 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 		networkPeeringState[uint32(v.ID)] = v.State
 	}
 
+	// A failed replay or its cleanup can leave a desired peering present in
+	// both spec and cache. Its set difference alone therefore cannot trigger
+	// another attempt. Pending replay persists in the Network status across
+	// reconciles; removed peers are excluded so cleanup remains authoritative.
+	retry := peeringsToRetry(specPeerVnis, missing, networkPeeringState)
+
 	var errs []error
 
-	if missing.Len() == 0 && added.Len() == 0 {
+	if missing.Len() == 0 && added.Len() == 0 && retry.Len() == 0 {
 		if mbPeerVnis.Len() == 0 {
 			return nil
 		}
@@ -319,7 +344,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 		}
 	}
 
-	if missing.Len() != 0 || added.Len() != 0 {
+	if missing.Len() != 0 || added.Len() != 0 || retry.Len() != 0 {
 		for _, peeredVNI := range missing.UnsortedList() {
 			log.V(1).Info("Checking the existence of the peeredVNI in dp-service (missing)", "peeredVNI", peeredVNI)
 			peeredVniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
@@ -329,8 +354,15 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			}
 			log.V(1).Info("Checked the existence of the peeredVNI in dp-service (missing)", "peeredVNI", peeredVNI, "peeredVniAvail", peeredVniAvail)
 
-			if err := r.MetalnetCache.RemoveVniFromPeerVnis(vni, peeredVNI); err != nil {
-				errs = append(errs, err)
+			// Explicitly clean imported routes from vni's table that point
+			// at peeredVNI (NextHop.VNI == peeredVNI). This is required for
+			// the remote-only peering case: when peeredVNI has no local
+			// interface, HandlePeeringRoutes would never see a later
+			// withdrawal (the reverse lookup no longer includes vni after
+			// we clear the cache entry below), so routes we mirrored into
+			// vni would leak.
+			if err := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI, ownVniAvail); err != nil {
+				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
 			if !peeredVniAvail.Spec.InUse {
@@ -357,7 +389,9 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			delete(networkPeeringState, peeredVNI)
 		}
 
-		for _, peeredVNI := range added.UnsortedList() {
+		// Union, rather than reactivating retries as new peers, keeps this
+		// processing idempotent and prevents duplicate subscription/replay.
+		for _, peeredVNI := range added.Union(retry).UnsortedList() {
 			if !ownVniAvail {
 				return nil
 			}
@@ -375,24 +409,38 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, err)
 				continue
 			}
+			// Everything from here on must roll back the cache entry on failure so
+			// the next reconcile re-evaluates this peering as "added". If cleanup
+			// also fails, the entry is retained and peeringsToRetry retries it
+			// because its desired peering remains in the Error state.
+			peeringFailed := false
 			if ownVniAvail && !peeredVniAvail.Spec.InUse {
 				if err := r.subscribeIfNotSubscribed(ctx, peeredVNI); err != nil {
 					networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
 					errs = append(errs, err)
-					continue
+					peeringFailed = true
 				}
 			}
-			if ownVniAvail && peeredVniAvail.Spec.InUse {
+			if !peeringFailed && ownVniAvail {
 				if err := r.recycleVNISubscription(ctx, vni); err != nil {
 					networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
 					errs = append(errs, err)
-					continue
-				}
-				if err := r.recycleVNISubscription(ctx, peeredVNI); err != nil {
+					peeringFailed = true
+				} else if err := r.recycleVNISubscription(ctx, peeredVNI); err != nil {
 					networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
 					errs = append(errs, err)
+					peeringFailed = true
+				}
+			}
+			if peeringFailed {
+				// Best-effort route cleanup BEFORE discarding the cache entry.
+				// A partial replay may have installed some routes into vni's
+				// table with next-hop vni = peeredVNI.
+				if cuErr := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI, true); cuErr != nil {
+					errs = append(errs, fmt.Errorf("failed to clean up partial peered routes for vni %d via %d: %w", vni, peeredVNI, cuErr))
 					continue
 				}
+				continue
 			}
 
 			networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateReady

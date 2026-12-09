@@ -123,3 +123,15 @@ func (c *MetalnetCache) GetLoadBalancerServer(vni uint32, ip string) (types.UID,
 	uid, exists := innerMap[ip]
 	return uid, exists
 }
+
+func (c *MetalnetCache) GetPeeringVnis(peerVNI uint32) sets.Set[uint32] {
+	c.mtxPeeredVnis.RLock()
+	defer c.mtxPeeredVnis.RUnlock()
+	result := sets.New[uint32]()
+	for localVni, peerSet := range c.peeredVnis {
+		if peerSet.Has(peerVNI) {
+			result.Insert(localVni)
+		}
+	}
+	return result
+}
