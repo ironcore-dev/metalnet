@@ -1029,6 +1029,76 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
 		})
 
+		It("should preserve a remote subscription until its last local peering is removed", func() {
+			const remoteVNI uint32 = 926
+
+			createLocalPeering := func(name string, localVNI int32, ip netip.Addr) *metalnetv1alpha1.Network {
+				GinkgoHelper()
+				localNet := &metalnetv1alpha1.Network{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkSpec{
+						ID:        localVNI,
+						PeeredIDs: []int32{int32(remoteVNI)},
+					},
+				}
+				Expect(k8sClient.Create(ctx, localNet)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(k8sClient.Delete(ctx, localNet)).To(Succeed())
+					Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+				})
+
+				iface := &metalnetv1alpha1.NetworkInterface{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name + "-iface",
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+						NetworkRef: corev1.LocalObjectReference{Name: localNet.Name},
+						NodeName:   &testNode,
+						IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+						IPs: []metalnetv1alpha1.IP{
+							{Addr: ip},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(k8sClient.Delete(ctx, iface)).To(Succeed())
+					Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				})
+				Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+				return localNet
+			}
+
+			By("establishing two local VNIs that import the same remote VNI")
+			localA := createLocalPeering("peering-shared-a", 924, netip.MustParseAddr("10.0.11.1"))
+			localC := createLocalPeering("peering-shared-c", 925, netip.MustParseAddr("10.0.12.1"))
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(remoteVNI))).To(BeTrue())
+
+			removePeers := func(network *metalnetv1alpha1.Network) {
+				GinkgoHelper()
+				base := network.DeepCopy()
+				network.Spec.PeeredIDs = nil
+				Expect(k8sClient.Patch(ctx, network, client.MergeFrom(base))).To(Succeed())
+				Expect(networkReconcile(ctx, *network)).To(Succeed())
+			}
+
+			By("keeping the remote subscription while the other local VNI still imports it")
+			removePeers(localC)
+			Expect(metalnetCache.IsVniPeered(remoteVNI)).To(BeTrue())
+			peers, _ := metalnetCache.GetPeerVnis(uint32(localA.Spec.ID))
+			Expect(peers.Has(remoteVNI)).To(BeTrue())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(remoteVNI))).To(BeTrue())
+
+			By("unsubscribing when the last local importer is removed")
+			removePeers(localA)
+			Expect(metalnetCache.IsVniPeered(remoteVNI)).To(BeFalse())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(remoteVNI))).To(BeFalse())
+		})
 	})
 
 	Context("When deleting a Network", Ordered, func() {
