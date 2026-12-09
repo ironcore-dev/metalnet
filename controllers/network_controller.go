@@ -366,6 +366,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	}
 
 	var errs []error
+	statusChanged := false
 
 	// When the local VNI has no interface on this node, the cache cannot
 	// stay valid: its route table may be gone and anything we imported is
@@ -379,12 +380,15 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
-			delete(networkPeeringState, peeredVNI)
+			if _, ok := networkPeeringState[peeredVNI]; ok {
+				delete(networkPeeringState, peeredVNI)
+				statusChanged = true
+			}
 		}
 	}
 
 	if missing.Len() == 0 && added.Len() == 0 && retry.Len() == 0 {
-		if mbPeerVnis.Len() == 0 {
+		if mbPeerVnis.Len() == 0 && !statusChanged {
 			if err := errors.Join(errs...); err != nil {
 				return fmt.Errorf("error removing vnis from peer vnis: %w", err)
 			}
@@ -424,19 +428,17 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 					errs = append(errs, err)
 					continue
 				}
-			} else if peeredVniAvail.Spec.InUse && ownVniAvail {
+			}
+			if ownVniAvail {
 				if err := r.MetalnetMBClient.CleanupNotPeeredRoutes(vni); err != nil {
 					errs = append(errs, err)
 					continue
 				}
-				if err := r.MetalnetMBClient.CleanupNotPeeredRoutes(peeredVNI); err != nil {
-					errs = append(errs, err)
-					continue
-				}
-			} else {
-				if err := r.MetalnetMBClient.CleanupNotPeeredRoutes(vni); err != nil {
-					errs = append(errs, err)
-					continue
+				if peeredVniAvail.Spec.InUse {
+					if err := r.MetalnetMBClient.CleanupNotPeeredRoutes(peeredVNI); err != nil {
+						errs = append(errs, err)
+						continue
+					}
 				}
 			}
 
