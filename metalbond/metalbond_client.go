@@ -263,22 +263,22 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			continue
 		}
 
-		// Prefix filter — honor peeredPrefixes if set for this localVNI.
-		peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
-		addRoute := true
-		if ok {
-			if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
-				addRoute = false
-				for _, p := range allowed {
-					if p.Contains(dest.Prefix.Addr()) {
-						addRoute = true
-						break
+		if add {
+			// Prefix policy applies to additions only, not withdrawals.
+			peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
+			addRoute := true
+			if ok {
+				if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
+					addRoute = false
+					advertised := dest.Prefix.Masked()
+					for _, p := range allowed {
+						if p.Contains(advertised.Addr()) && p.Bits() <= advertised.Bits() {
+							addRoute = true
+							break
+						}
 					}
 				}
 			}
-		}
-
-		if add {
 			if addRoute {
 				if err := c.addLocalRoute(vni, mb.VNI(localVNI), dest, hop); err != nil {
 					errStrs = append(errStrs, err.Error())
@@ -292,8 +292,8 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			)
 			if err != nil {
 				errStrs = append(errStrs, fmt.Sprintf(
-					"error listing local vni %d routes before withdrawal: %v",
-					localVNI, err,
+					"error listing local vni %d routes; cannot remove peering route %s via remote vni %d, next hop %s: %v",
+					localVNI, dest.Prefix, vni, hop.TargetAddress, err,
 				))
 				continue
 			}
@@ -435,13 +435,17 @@ func (c *MetalnetClient) CleanupNotPeeredRoutes(vni uint32) error {
 
 // CleanupPeeringPair takes the list-delete-remove sequence under the same
 // lock HandlePeeringRoutes uses, so a route announced mid-removal cannot
-// outlive the cache entry. localVniAvailable=false skips the dpdk cleanup
-// (nothing to clean when the local vni has no interface).
-func (c *MetalnetClient) CleanupPeeringPair(vni, peeredVNI uint32, localVniAvailable bool) error {
+// outlive the cache entry. Availability must be read under this lock: a newer
+// local route table may already contain an imported route.
+func (c *MetalnetClient) CleanupPeeringPair(vni, peeredVNI uint32) error {
 	c.peeringMtx.Lock()
 	defer c.peeringMtx.Unlock()
 
-	if localVniAvailable {
+	localVni, err := c.dpdk.GetVni(context.TODO(), vni, 0)
+	if err != nil {
+		return fmt.Errorf("error getting local vni %d from dpdk: %w", vni, err)
+	}
+	if localVni.Spec.InUse {
 		if err := c.cleanupPeeredRoutesViaLocked(vni, peeredVNI); err != nil {
 			return err
 		}
