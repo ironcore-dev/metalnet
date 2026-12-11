@@ -67,7 +67,7 @@ func (r *NetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 }
 
 func (r *NetworkReconciler) reconcileExists(ctx context.Context, log logr.Logger, network *metalnetv1alpha1.Network) (ctrl.Result, error) {
-	log = log.WithValues("VNI", network.Spec.ID)
+	log = log.WithValues("vni", network.Spec.ID)
 	if !network.DeletionTimestamp.IsZero() {
 		return r.delete(ctx, log, network)
 	}
@@ -129,17 +129,15 @@ func (r *NetworkReconciler) delete(ctx context.Context, log logr.Logger, network
 		}
 	}
 
-	log.V(1).Info("Deleting peered VNIs")
+	log.V(1).Info("Cleaning up peered VNIs")
 	if err := r.deletePeeredVNIs(ctx, log, vni); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.V(1).Info("Deleted peered VNIs")
 
-	log.V(1).Info("Unsubscribing from metalbond if not subscribed")
+	log.V(1).Info("Ensuring that we are unsubscribed from metalbond")
 	if err := r.unsubscribeIfSubscribed(ctx, vni); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.V(1).Info("Unsubscribed from metalbond if subscribed")
 
 	log.V(1).Info("Cleanup done, removing finalizer")
 	if err := clientutils.PatchRemoveFinalizer(ctx, r.Client, network, r.networkFinalizer()); err != nil {
@@ -174,18 +172,15 @@ func (r *NetworkReconciler) reconcile(ctx context.Context, log logr.Logger, netw
 
 	if !vniAvail.Spec.InUse {
 		if !r.MetalnetCache.IsVniPeered(vni) {
-			log.V(1).Info("VNI doesn't exist in dp-service and no peering, unsubscribe from it")
+			log.V(1).Info("Ensuring unused VNI is unsubscribed from metalbond")
 			if err := r.unsubscribeIfSubscribed(ctx, vni); err != nil {
 				return ctrl.Result{}, err
 			}
-			log.V(1).Info("VNI doesn't exist in dp-service and no peering, unsubscribed from it")
 		}
 
-		log.V(1).Info("Reconciling peered VNIs")
 		if err := r.reconcilePeeredVNIs(ctx, log, network, vni, vniAvail.Spec.InUse); err != nil {
 			return ctrl.Result{}, err
 		}
-		log.V(1).Info("Reconciled peered VNIs")
 		return ctrl.Result{}, nil
 	}
 	log.V(1).Info("Checked existence of the VNI")
@@ -196,17 +191,14 @@ func (r *NetworkReconciler) reconcile(ctx context.Context, log logr.Logger, netw
 	}
 	log.V(1).Info("Created dpdk default route if not existed")
 
-	log.V(1).Info("Reconciling peered VNIs")
 	if err := r.reconcilePeeredVNIs(ctx, log, network, vni, vniAvail.Spec.InUse); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.V(1).Info("Reconciled peered VNIs")
 
-	log.V(1).Info("Subscribing to metalbond if not subscribed")
+	log.V(1).Info("Ensuring metalbond subscription")
 	if err := r.subscribeIfNotSubscribed(ctx, vni); err != nil {
 		return ctrl.Result{}, err
 	}
-	log.V(1).Info("Subscribed to metalbond if not subscribed")
 
 	return ctrl.Result{}, nil
 }
@@ -320,7 +312,7 @@ func peeringsToRetry(
 }
 
 func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Logger, network *metalnetv1alpha1.Network, vni uint32, ownVniAvail bool) error {
-	log.V(1).Info("reconcilePeeredVNIs", "vni", vni, "ownVniAvail", ownVniAvail)
+	log.V(1).Info("Reconciling peered VNIs", "ownVniAvailable", ownVniAvail)
 
 	// the ok flag is ignored because the existence of the VNI is already checked before this function is called
 	mbPeerVnis, _ := r.MetalnetCache.GetPeerVnis(vni)
@@ -402,13 +394,12 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 
 	if missing.Len() != 0 || added.Len() != 0 || retry.Len() != 0 {
 		for _, peeredVNI := range missing.UnsortedList() {
-			log.V(1).Info("Checking the existence of the peeredVNI in dp-service (missing)", "peeredVNI", peeredVNI)
+			log.V(1).Info("Cleaning up removed peering", "peeredVNI", peeredVNI)
 			peeredVniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
 			if err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			log.V(1).Info("Checked the existence of the peeredVNI in dp-service (missing)", "peeredVNI", peeredVNI, "peeredVniAvail", peeredVniAvail)
 
 			// Explicitly clean imported routes from vni's table that point
 			// at peeredVNI (NextHop.VNI == peeredVNI). This is required for
@@ -456,14 +447,13 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			}
 			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, true)
 			networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStatePending
-			log.V(1).Info("Checking the existence of the peeredVNI in dp-service (added)", "peeredVNI", peeredVNI)
+			log.V(1).Info("Ensuring peered VNI", "peeredVNI", peeredVNI)
 			peeredVniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
 			if err != nil {
 				networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
 				errs = append(errs, err)
 				continue
 			}
-			log.V(1).Info("Checked the existence of the peeredVNI in dp-service (added)", "peeredVNI", peeredVNI, "peeredVniAvail", peeredVniAvail)
 			if err := r.MetalnetCache.AddVniToPeerVnis(vni, peeredVNI); err != nil {
 				networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
 				errs = append(errs, err)
@@ -516,11 +506,11 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 		})
 
 	}
-	log.V(1).Info("Updating network status peerings", "", newStatusPeerings)
+	log.V(1).Info("Updating network peering statuses", "peerings", newStatusPeerings)
 	if err := r.patchStatus(ctx, network, func() {
 		network.Status.Peerings = newStatusPeerings
 	}); err != nil {
-		log.Error(err, "Failed to patch network peerings status", "vni", vni)
+		log.Error(err, "Failed to patch network peering statuses")
 		errs = append(errs, fmt.Errorf("error patching network peerings status: %w", err))
 	}
 
@@ -566,7 +556,7 @@ func (r *NetworkReconciler) deletePeeredVNIs(ctx context.Context, log logr.Logge
 			errs = append(errs, err)
 			continue
 		}
-		log.V(1).Info("Checking existence of the ", "peered VNI", peeredVNI)
+		log.V(1).Info("Checking peered VNI availability during network deletion", "peeredVNI", peeredVNI)
 		vniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
 		if err != nil {
 			errs = append(errs, err)
