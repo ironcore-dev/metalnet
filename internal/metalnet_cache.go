@@ -80,27 +80,25 @@ func (c *MetalnetCache) GetPeerVnis(vni uint32) (sets.Set[uint32], bool) {
 func (c *MetalnetCache) AddVniToPeerVnis(vni, peeredVNI uint32) error {
 	c.mtxPeeredVnis.Lock()
 	defer c.mtxPeeredVnis.Unlock()
-	c.log.V(1).Info("Adding to peered VNI list", "VNI", vni, "peeredVNI", peeredVNI)
+	c.log.V(1).Info("Adding peering to cache", "vni", vni, "peeredVNI", peeredVNI)
 	set, ok := c.peeredVnis[vni]
 	if !ok {
 		set = sets.New[uint32]()
 		c.peeredVnis[vni] = set
 	}
 	set.Insert(peeredVNI)
-	c.log.V(1).Info("Added to peered VNI list", "VNI", vni, "peeredVNI", peeredVNI)
 	return nil
 }
 
 func (c *MetalnetCache) RemoveVniFromPeerVnis(vni, peeredVNI uint32) error {
 	c.mtxPeeredVnis.Lock()
 	defer c.mtxPeeredVnis.Unlock()
-	c.log.V(1).Info("Removing from peered VNI list", "VNI", vni, "peeredVNI", peeredVNI)
+	c.log.V(1).Info("Removing peering from cache", "vni", vni, "peeredVNI", peeredVNI)
 	set, ok := c.peeredVnis[vni]
 	if !ok {
 		return nil
 	}
 	set.Delete(peeredVNI)
-	c.log.V(1).Info("Removed from peered VNI list", "VNI", vni, "peeredVNI", peeredVNI)
 	return nil
 }
 
