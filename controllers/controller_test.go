@@ -21,7 +21,10 @@ import (
 
 	dpdkerrors "github.com/ironcore-dev/dpservice/go/dpservice-go/errors"
 	dpdk "github.com/ironcore-dev/dpservice/go/dpservice-go/proto"
+	mb "github.com/ironcore-dev/metalbond"
+	mbproto "github.com/ironcore-dev/metalbond/pb"
 	metalnetv1alpha1 "github.com/ironcore-dev/metalnet/api/v1alpha1"
+	"github.com/ironcore-dev/metalnet/metalbond"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -98,7 +101,7 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 
 			Expect(updatedNetwork.Spec.PeeredIDs).To(Equal([]int32{4, 5}))
 		})
-		It("should update peering status successfully", func() {
+		It("should reconcile peering status and routes when both VNIs are local", func() {
 			By("creating a network")
 			network = &metalnetv1alpha1.Network{
 				ObjectMeta: metav1.ObjectMeta{
@@ -108,6 +111,12 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 				Spec: metalnetv1alpha1.NetworkSpec{
 					ID:        111,
 					PeeredIDs: []int32{112},
+					PeeredPrefixes: []metalnetv1alpha1.PeeredPrefix{{
+						ID: 112,
+						Prefixes: []metalnetv1alpha1.IPPrefix{{
+							Prefix: netip.MustParsePrefix("10.0.0.0/24"),
+						}},
+					}},
 				},
 			}
 			Expect(k8sClient.Create(ctx, network)).To(Succeed())
@@ -192,6 +201,14 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 
 			// Create the NetworkInterface k8s object
 			Expect(k8sClient.Create(ctx, networkInterface2)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, networkInterface)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *networkInterface)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, networkInterface2)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *networkInterface2)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, network2)).To(Succeed())
+				Expect(networkReconcile(ctx, *network2)).To(Succeed())
+			})
 
 			Expect(ifaceReconcile(ctx, *networkInterface2)).To(Succeed())
 			// Fetch the updated Iface object from k8s
@@ -219,9 +236,51 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 					State: metalnetv1alpha1.NetworkPeeringStateReady,
 				}))))
 
-			By("reconciling networks again to see if status is not overwritten")
+			// Use a distinct prefix and drive received-route callbacks directly.
+			// No received-RIB next hop remains to reinstall it after withdrawal.
+			dest := mb.Destination{
+				IPVersion: mb.IPV4,
+				Prefix:    netip.MustParsePrefix("10.0.0.50/32"),
+			}
+			hop := mb.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     uint32(network2.Spec.ID),
+				Type:          mbproto.NextHopType_STANDARD,
+			}
+			expectRoute := func(vni uint32) {
+				GinkgoHelper()
+				routes, err := dpdkClient.ListRoutes(ctx, vni)
+				Expect(err).NotTo(HaveOccurred(), "listing routes in VNI %d", vni)
+				Expect(routes.Items).To(ContainElement(SatisfyAll(
+					HaveField("Spec.Prefix.String()", dest.Prefix.String()),
+					HaveField("Spec.NextHop.VNI", uint32(network2.Spec.ID)),
+					HaveField("Spec.NextHop.IP.String()", hop.TargetAddress.String()),
+				)), "route in VNI %d", vni)
+			}
+			expectNoRoute := func(vni uint32) {
+				GinkgoHelper()
+				routes, err := dpdkClient.ListRoutes(ctx, vni)
+				Expect(err).NotTo(HaveOccurred(), "listing routes in VNI %d", vni)
+				Expect(routes.Items).NotTo(ContainElement(
+					HaveField("Spec.Prefix.String()", dest.Prefix.String()),
+				), "route in VNI %d", vni)
+			}
+			DeferCleanup(func() {
+				Expect(metalnetMBClient.RemoveRoute(mb.VNI(network2.Spec.ID), dest, hop)).To(Succeed())
+			})
+
+			By("installing a STANDARD route in B and importing it into A")
+			expectNoRoute(uint32(network.Spec.ID))
+			expectNoRoute(uint32(network2.Spec.ID))
+			Expect(metalnetMBClient.AddRoute(mb.VNI(network2.Spec.ID), dest, hop)).To(Succeed())
+			expectRoute(uint32(network.Spec.ID))
+			expectRoute(uint32(network2.Spec.ID))
+
+			By("reconciling networks again without overwriting status or routes")
 			Expect(networkReconcile(ctx, *network)).To(Succeed())
 			Expect(networkReconcile(ctx, *network2)).To(Succeed())
+			expectRoute(uint32(network.Spec.ID))
+			expectRoute(uint32(network2.Spec.ID))
 
 			By("validating peering status again")
 			Eventually(Object(network)).Should(SatisfyAll(
@@ -235,6 +294,16 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 					ID:    network.Spec.ID,
 					State: metalnetv1alpha1.NetworkPeeringStateReady,
 				}))))
+
+			By("withdrawing the source route from B while the peerings still exist")
+			Expect(metalnetMBClient.RemoveRoute(mb.VNI(network2.Spec.ID), dest, hop)).To(Succeed())
+			expectNoRoute(uint32(network.Spec.ID))
+			expectNoRoute(uint32(network2.Spec.ID))
+
+			By("reinstalling the route before removing the peerings")
+			Expect(metalnetMBClient.AddRoute(mb.VNI(network2.Spec.ID), dest, hop)).To(Succeed())
+			expectRoute(uint32(network.Spec.ID))
+			expectRoute(uint32(network2.Spec.ID))
 
 			By("Removing peeredIDs")
 			// Update the k8s network object
@@ -257,16 +326,778 @@ var _ = Describe("Network Controller", Label("network"), Ordered, func() {
 			Eventually(Object(network2)).Should(SatisfyAll(
 				HaveField("Status.Peerings", BeEmpty())))
 
-			// Deletes the k8s network object after spec is completed
-			DeferCleanup(func(ctx SpecContext) {
-				Expect(k8sClient.Delete(ctx, networkInterface)).To(Succeed())
-				Expect(ifaceReconcile(ctx, *networkInterface)).To(Succeed())
-				Expect(k8sClient.Delete(ctx, networkInterface2)).To(Succeed())
-				Expect(ifaceReconcile(ctx, *networkInterface2)).To(Succeed())
-				Expect(k8sClient.Delete(ctx, network2)).To(Succeed())
-				Expect(networkReconcile(ctx, *network2)).To(Succeed())
+			By("removing A's imported route while preserving B's own route and subscription")
+			expectNoRoute(uint32(network.Spec.ID))
+			expectRoute(uint32(network2.Spec.ID))
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(network2.Spec.ID))).To(BeTrue())
+			for _, vni := range []uint32{uint32(network.Spec.ID), uint32(network2.Spec.ID)} {
+				vniAvail, err := dpdkClient.GetVni(ctx, vni, uint8(dpdk.VniType_VNI_IPV4))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(vniAvail.Spec.InUse).To(BeTrue(), "VNI %d must retain its local interface", vni)
+			}
+		})
+
+		It("should not error when the local VNI has no dpdk route table yet", func() {
+			// HandlePeeringRoutes receives UPDATEs announced on the PEER vni
+			// and reverse-looks up which local vnis declared a peering with
+			// it. For each such local vni, it gates on GetVni(localVNI).InUse
+			// and silently skips when the local vni's dpdk route table is
+			// not yet allocated (no local interface). Driving this path
+			// directly must short-circuit cleanly without surfacing an error.
+
+			const localVNI uint32 = 900
+			const peerVNI mb.VNI = 901
+
+			By("confirming the local VNI has no dpdk table")
+			vniAvail, err := dpdkClient.GetVni(ctx, localVNI, uint8(dpdk.VniType_VNI_IPV4))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vniAvail.Spec.InUse).To(BeFalse())
+
+			By("seeding the cache: local 900 peers with 901")
+			Expect(metalnetCache.AddVniToPeerVnis(localVNI, uint32(peerVNI))).To(Succeed())
+			DeferCleanup(func() {
+				Expect(metalnetCache.RemoveVniFromPeerVnis(localVNI, uint32(peerVNI))).To(Succeed())
 			})
 
+			By("simulating a peered-route UPDATE on the peer vni before any local interface exists")
+			dest := mb.Destination{
+				IPVersion: mb.IPV4,
+				Prefix:    netip.MustParsePrefix("10.99.0.0/24"),
+			}
+			hop := mb.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     uint32(peerVNI),
+				Type:          mbproto.NextHopType_STANDARD,
+			}
+			Expect(metalnetMBClient.HandlePeeringRoutes(peerVNI, dest, hop, true)).To(Succeed())
+
+			By("re-asserting the local VNI is still not materialized in dpdk")
+			vniAvail, err = dpdkClient.GetVni(ctx, localVNI, uint8(dpdk.VniType_VNI_IPV4))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vniAvail.Spec.InUse).To(BeFalse())
+		})
+
+		It("should reconcile the route lifecycle for a remote-only peer", func() {
+			const localVNI int32 = 920
+			const peerVNI uint32 = 921
+
+			expectVniInUse := func(vni uint32, inUse bool) {
+				GinkgoHelper()
+				vniAvail, err := dpdkClient.GetVni(ctx, vni, uint8(dpdk.VniType_VNI_IPV4))
+				Expect(err).NotTo(HaveOccurred(), "getting VNI %d", vni)
+				Expect(vniAvail.Spec.InUse).To(Equal(inUse), "availability of VNI %d", vni)
+			}
+
+			By("confirming neither VNI has a local interface yet")
+			expectVniInUse(uint32(localVNI), false)
+			expectVniInUse(peerVNI, false)
+
+			By("creating the local network with a declared (remote) peering")
+			localNet := &metalnetv1alpha1.Network{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "peering-local",
+					Namespace: ns.Name,
+				},
+				Spec: metalnetv1alpha1.NetworkSpec{
+					ID:        localVNI,
+					PeeredIDs: []int32{int32(peerVNI)},
+				},
+			}
+			Expect(k8sClient.Create(ctx, localNet)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, localNet)).To(Succeed())
+				Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			})
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+
+			By("creating an interface in the local network so dpdk allocates the VNI table")
+			iface := &metalnetv1alpha1.NetworkInterface{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "peering-local-iface",
+					Namespace: ns.Name,
+				},
+				Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+					NetworkRef: corev1.LocalObjectReference{Name: localNet.Name},
+					NodeName:   &testNode,
+					IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+					IPs: []metalnetv1alpha1.IP{
+						{Addr: netip.MustParseAddr("10.0.9.1")},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, iface)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+			})
+			Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+
+			By("confirming A is available while B remains remote-only")
+			expectVniInUse(uint32(localVNI), true)
+			expectVniInUse(peerVNI, false)
+
+			By("establishing the peering through network reconciliation, without seeding the cache")
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			peers, ok := metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(ok).To(BeTrue())
+			Expect(peers.UnsortedList()).To(ConsistOf(peerVNI))
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeTrue())
+			expectPeeringReady := func() {
+				GinkgoHelper()
+				Eventually(Object(localNet)).Should(HaveField("Status.Peerings", ConsistOf(
+					metalnetv1alpha1.NetworkPeeringStatus{
+						ID:    int32(peerVNI),
+						State: metalnetv1alpha1.NetworkPeeringStateReady,
+					},
+				)))
+			}
+			expectPeeringReady()
+
+			// Drive the full received-route callbacks, including the own-VNI
+			// path for absent B. This does not seed metalbond's received RIB
+			// or exercise wire delivery or alternate-hop recovery.
+			peerPrefix := netip.MustParsePrefix("10.99.9.1/32")
+			dest := mb.Destination{
+				IPVersion: mb.IPV4,
+				Prefix:    peerPrefix,
+			}
+			hop := mb.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     peerVNI,
+				Type:          mbproto.NextHopType_STANDARD,
+			}
+			expectRoute := func() {
+				GinkgoHelper()
+				routes, err := dpdkClient.ListRoutes(ctx, uint32(localVNI))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(routes.Items).To(ContainElement(SatisfyAll(
+					HaveField("Spec.Prefix.String()", peerPrefix.String()),
+					HaveField("Spec.NextHop.VNI", peerVNI),
+					HaveField("Spec.NextHop.IP.String()", hop.TargetAddress.String()),
+				)))
+			}
+			expectNoRoute := func() {
+				GinkgoHelper()
+				routes, err := dpdkClient.ListRoutes(ctx, uint32(localVNI))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(routes.Items).NotTo(ContainElement(
+					HaveField("Spec.Prefix.String()", peerPrefix.String()),
+				))
+			}
+			DeferCleanup(func() {
+				Expect(metalnetMBClient.RemoveRoute(mb.VNI(peerVNI), dest, hop)).To(Succeed())
+			})
+
+			By("adding a STANDARD route from remote-only B through the full callback")
+			expectNoRoute()
+			Expect(metalnetMBClient.AddRoute(mb.VNI(peerVNI), dest, hop)).To(Succeed())
+			expectRoute()
+			expectVniInUse(peerVNI, false)
+
+			By("preserving the imported route and Ready status on unchanged reconciliation")
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			expectRoute()
+			expectPeeringReady()
+
+			By("withdrawing the route through the full callback while B remains unavailable")
+			Expect(metalnetMBClient.RemoveRoute(mb.VNI(peerVNI), dest, hop)).To(Succeed())
+			expectNoRoute()
+			expectVniInUse(peerVNI, false)
+
+			By("reinstalling the route before removing the peering")
+			Expect(metalnetMBClient.AddRoute(mb.VNI(peerVNI), dest, hop)).To(Succeed())
+			expectRoute()
+			base := localNet.DeepCopy()
+			localNet.Spec.PeeredIDs = nil
+			Expect(k8sClient.Patch(ctx, localNet, client.MergeFrom(base))).To(Succeed())
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+
+			By("releasing the last import and remote subscription without removing A's interface")
+			expectNoRoute()
+			peers, _ = metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(peers).To(BeEmpty())
+			Expect(metalnetCache.GetPendingPeeredVNIs(uint32(localVNI))).To(BeEmpty())
+			Expect(metalnetCache.IsVniPeered(peerVNI)).To(BeFalse())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeFalse())
+			Eventually(Object(localNet)).Should(HaveField("Status.Peerings", BeEmpty()))
+			expectVniInUse(uint32(localVNI), true)
+			expectVniInUse(peerVNI, false)
+		})
+
+		It("should replay a stored peer route when the first local interface appears", func() {
+			const localVNI int32 = 927
+			const peerVNI uint32 = 928
+			dest := metalbond.Destination{Prefix: netip.MustParsePrefix("10.99.13.1/32")}
+			hop := metalbond.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     mb.VNI(peerVNI),
+				TargetHopType: mbproto.NextHopType_STANDARD,
+			}
+			expectVniInUse := func(vni uint32, inUse bool) {
+				GinkgoHelper()
+				vniAvail, err := dpdkClient.GetVni(ctx, vni, uint8(dpdk.VniType_VNI_IPV4))
+				Expect(err).NotTo(HaveOccurred(), "getting VNI %d", vni)
+				Expect(vniAvail.Spec.InUse).To(Equal(inUse), "availability of VNI %d", vni)
+			}
+
+			By("creating A with a desired remote peer B but no local interface")
+			expectVniInUse(uint32(localVNI), false)
+			expectVniInUse(peerVNI, false)
+			localNet := &metalnetv1alpha1.Network{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "peering-first-interface-replay",
+					Namespace: ns.Name,
+				},
+				Spec: metalnetv1alpha1.NetworkSpec{
+					ID:        localVNI,
+					PeeredIDs: []int32{int32(peerVNI)},
+				},
+			}
+			Expect(k8sClient.Create(ctx, localNet)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, localNet)).To(Succeed())
+				Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			})
+			trackedRoutes := &replayTrackingRouteUtil{RouteUtil: metalbondRouteUtil}
+			Expect(networkReconcileWithRouteUtil(ctx, *localNet, trackedRoutes)).To(Succeed())
+
+			By("storing B's route in metalbond before A has a route table")
+			// In production, B's VM route would originate on another host and
+			// already exist on the metalbond server before A subscribes.
+			// Simulate that pre-existing route data without a second publisher
+			// by seeding this test client's announcement store. B has no local
+			// interface: this is a fixture, not a real locally originated route.
+			// GetRoutesForVni replays both announced and received routes, so
+			// this exercises reconciliation/import when A's interface appears.
+			// It does not test the server's initial subscription delivery over
+			// the wire.
+			DeferCleanup(func(ctx SpecContext) {
+				if metalbondRouteUtil.IsRouteAnnounced(ctx, mb.VNI(peerVNI), dest, hop) {
+					Expect(metalbondRouteUtil.WithdrawRoute(ctx, mb.VNI(peerVNI), dest, hop)).To(Succeed())
+				}
+			})
+			Expect(metalbondRouteUtil.AnnounceRoute(ctx, mb.VNI(peerVNI), dest, hop)).To(Succeed())
+			Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, mb.VNI(peerVNI), dest, hop)).To(BeTrue())
+
+			By("deferring peering setup and replay while A remains unavailable")
+			Expect(networkReconcileWithRouteUtil(ctx, *localNet, trackedRoutes)).To(Succeed())
+			Expect(trackedRoutes.replayedVnis).To(BeEmpty())
+			peers, _ := metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(peers).To(BeEmpty())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeFalse())
+			expectVniInUse(uint32(localVNI), false)
+			expectVniInUse(peerVNI, false)
+
+			By("creating A's first local interface without re-announcing B's route")
+			iface := &metalnetv1alpha1.NetworkInterface{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "peering-first-interface",
+					Namespace: ns.Name,
+				},
+				Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+					NetworkRef: corev1.LocalObjectReference{Name: localNet.Name},
+					NodeName:   &testNode,
+					IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+					IPs: []metalnetv1alpha1.IP{
+						{Addr: netip.MustParseAddr("10.0.13.1")},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, iface)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+			})
+			Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+			expectVniInUse(uint32(localVNI), true)
+			expectVniInUse(peerVNI, false)
+			routes, err := dpdkClient.ListRoutes(ctx, uint32(localVNI))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(routes.Items).NotTo(ContainElement(
+				HaveField("Spec.Prefix.String()", dest.Prefix.String()),
+			))
+
+			By("replaying the previously stored route through network reconciliation")
+			// Do not call AddRoute or AnnounceRoute again: reconciliation must
+			// import the route stored before the interface existed.
+			Expect(networkReconcileWithRouteUtil(ctx, *localNet, trackedRoutes)).To(Succeed())
+			Expect(trackedRoutes.replayedVnis).To(ConsistOf(mb.VNI(localVNI), mb.VNI(peerVNI)))
+			routes, err = dpdkClient.ListRoutes(ctx, uint32(localVNI))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(routes.Items).To(ContainElement(SatisfyAll(
+				HaveField("Spec.Prefix.String()", dest.Prefix.String()),
+				HaveField("Spec.NextHop.VNI", peerVNI),
+				HaveField("Spec.NextHop.IP.String()", hop.TargetAddress.String()),
+			)))
+			peers, _ = metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(peers.UnsortedList()).To(ConsistOf(peerVNI))
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeTrue())
+			Expect(metalnetCache.GetPendingPeeredVNIs(uint32(localVNI))).To(BeEmpty())
+			Eventually(Object(localNet)).Should(HaveField("Status.Peerings", ConsistOf(
+				metalnetv1alpha1.NetworkPeeringStatus{
+					ID:    int32(peerVNI),
+					State: metalnetv1alpha1.NetworkPeeringStateReady,
+				},
+			)))
+			expectVniInUse(peerVNI, false)
+		})
+
+		It("should retry an errored peering without a spec-cache difference", func() {
+			const localVNI int32 = 922
+			const peerVNI uint32 = 923
+			peerPrefix := netip.MustParsePrefix("10.99.10.0/24")
+
+			By("creating the local network and an interface to allocate its route table")
+			localNet := &metalnetv1alpha1.Network{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "peering-retry",
+					Namespace: ns.Name,
+				},
+				Spec: metalnetv1alpha1.NetworkSpec{
+					ID:        localVNI,
+					PeeredIDs: []int32{int32(peerVNI)},
+				},
+			}
+			Expect(k8sClient.Create(ctx, localNet)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, localNet)).To(Succeed())
+				Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			})
+
+			iface := &metalnetv1alpha1.NetworkInterface{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "peering-retry-iface",
+					Namespace: ns.Name,
+				},
+				Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+					NetworkRef: corev1.LocalObjectReference{Name: localNet.Name},
+					NodeName:   &testNode,
+					IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+					IPs: []metalnetv1alpha1.IP{
+						{Addr: netip.MustParseAddr("10.0.10.1")},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, iface)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+			})
+
+			// This successful reconcile establishes A→B in both spec and cache.
+			// The next reconcile deliberately applies an unchanged spec.
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+
+			By("announcing a remote prefix, then deleting its imported local route")
+			hop := metalbond.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     mb.VNI(peerVNI),
+				TargetHopType: mbproto.NextHopType_STANDARD,
+			}
+			Expect(metalbondRouteUtil.AnnounceRoute(ctx, mb.VNI(peerVNI), metalbond.Destination{Prefix: peerPrefix}, hop)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(metalbondRouteUtil.WithdrawRoute(ctx, mb.VNI(peerVNI), metalbond.Destination{Prefix: peerPrefix}, hop)).To(Succeed())
+			})
+			_, err := dpdkClient.DeleteRoute(ctx, uint32(localVNI), &peerPrefix)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("explicitly marking the desired peering as errored")
+			// This injects the failed state; the preceding DeleteRoute removes
+			// the dataplane state which a successful retry must restore.
+			statusBase := localNet.DeepCopy()
+			localNet.Status.Peerings = []metalnetv1alpha1.NetworkPeeringStatus{{
+				ID:    localNet.Spec.PeeredIDs[0],
+				State: metalnetv1alpha1.NetworkPeeringStateError,
+			}}
+			Expect(k8sClient.Status().Patch(ctx, localNet, client.MergeFrom(statusBase))).To(Succeed())
+
+			By("reconciling the unchanged spec and observing the retry")
+			trackedRoutes := &replayTrackingRouteUtil{RouteUtil: metalbondRouteUtil}
+			Expect(networkReconcileWithRouteUtil(ctx, *localNet, trackedRoutes)).To(Succeed())
+			Expect(trackedRoutes.replayedVnis).To(ConsistOf(mb.VNI(localVNI), mb.VNI(peerVNI)))
+
+			routes, err := dpdkClient.ListRoutes(ctx, uint32(localVNI))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(routes.Items).To(ContainElement(SatisfyAll(
+				HaveField("Spec.Prefix.String()", peerPrefix.String()),
+				HaveField("Spec.NextHop.VNI", peerVNI),
+			)))
+
+			updatedNet := &metalnetv1alpha1.Network{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(localNet), updatedNet)).To(Succeed())
+			Expect(updatedNet.Status.Peerings).To(ConsistOf(metalnetv1alpha1.NetworkPeeringStatus{
+				ID:    localNet.Spec.PeeredIDs[0],
+				State: metalnetv1alpha1.NetworkPeeringStateReady,
+			}))
+		})
+
+		It("should keep a peer subscribed after its last local interface is deleted", func() {
+			const localVNI int32 = 929
+			const peerVNI uint32 = 930
+
+			createLocalNetwork := func(name string, vni int32, ip netip.Addr, peeredIDs ...int32) (*metalnetv1alpha1.Network, *metalnetv1alpha1.NetworkInterface) {
+				GinkgoHelper()
+				net := &metalnetv1alpha1.Network{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkSpec{
+						ID:        vni,
+						PeeredIDs: peeredIDs,
+					},
+				}
+				Expect(k8sClient.Create(ctx, net)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, net))).To(Succeed())
+					Expect(networkReconcile(ctx, *net)).To(Succeed())
+				})
+
+				iface := &metalnetv1alpha1.NetworkInterface{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name + "-iface",
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+						NetworkRef: corev1.LocalObjectReference{Name: net.Name},
+						NodeName:   &testNode,
+						IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+						IPs: []metalnetv1alpha1.IP{
+							{Addr: ip},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					// B's interface is explicitly deleted during the test.
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, iface))).To(Succeed())
+					Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				})
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				Expect(networkReconcile(ctx, *net)).To(Succeed())
+				return net, iface
+			}
+			expectVniInUse := func(vni uint32, inUse bool) {
+				GinkgoHelper()
+				vniAvail, err := dpdkClient.GetVni(ctx, vni, uint8(dpdk.VniType_VNI_IPV4))
+				Expect(err).NotTo(HaveOccurred(), "getting VNI %d", vni)
+				Expect(vniAvail.Spec.InUse).To(Equal(inUse), "availability of VNI %d", vni)
+			}
+
+			By("establishing A to B peering with one local interface in each VNI")
+			peerNet, peerIface := createLocalNetwork("peering-last-interface-b", int32(peerVNI), netip.MustParseAddr("10.0.14.2"))
+			localNet, _ := createLocalNetwork("peering-last-interface-a", localVNI, netip.MustParseAddr("10.0.14.1"), int32(peerVNI))
+			expectVniInUse(uint32(localVNI), true)
+			expectVniInUse(peerVNI, true)
+			peers, _ := metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(peers.UnsortedList()).To(ConsistOf(peerVNI))
+			Expect(metalnetCache.IsVniPeered(peerVNI)).To(BeTrue())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeTrue())
+			Eventually(Object(localNet)).Should(HaveField("Status.Peerings", ConsistOf(
+				metalnetv1alpha1.NetworkPeeringStatus{
+					ID:    int32(peerVNI),
+					State: metalnetv1alpha1.NetworkPeeringStateReady,
+				},
+			)))
+
+			By("deleting only B's last interface, keeping both networks and A's peering")
+			Expect(k8sClient.Delete(ctx, peerIface)).To(Succeed())
+			Expect(ifaceReconcile(ctx, *peerIface)).To(Succeed())
+			expectVniInUse(uint32(localVNI), true)
+			expectVniInUse(peerVNI, false)
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(peerNet), peerNet)).To(Succeed())
+			Expect(peerNet.DeletionTimestamp.IsZero()).To(BeTrue())
+
+			By("reconciling B without dropping the subscription needed by A")
+			Expect(networkReconcile(ctx, *peerNet)).To(Succeed())
+			// Check before reconciling A again, so A cannot repair an
+			// erroneous unsubscription caused by B losing its interface.
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeTrue())
+			Expect(metalnetCache.IsVniPeered(peerVNI)).To(BeTrue())
+			peers, _ = metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(peers.UnsortedList()).To(ConsistOf(peerVNI))
+			Eventually(Object(localNet)).Should(HaveField("Spec.PeeredIDs", ConsistOf(int32(peerVNI))))
+
+			By("releasing B's subscription after its last importer is removed")
+			base := localNet.DeepCopy()
+			localNet.Spec.PeeredIDs = nil
+			Expect(k8sClient.Patch(ctx, localNet, client.MergeFrom(base))).To(Succeed())
+			Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+			Expect(metalnetCache.IsVniPeered(peerVNI)).To(BeFalse())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeFalse())
+			peers, _ = metalnetCache.GetPeerVnis(uint32(localVNI))
+			Expect(peers).To(BeEmpty())
+			Eventually(Object(localNet)).Should(HaveField("Status.Peerings", BeEmpty()))
+			expectVniInUse(uint32(localVNI), true)
+			expectVniInUse(peerVNI, false)
+		})
+
+		It("should preserve mixed local and remote imports when an importer loses its interface", func() {
+			const vniA int32 = 931
+			const vniB int32 = 932
+			const vniC int32 = 933
+			prefixA := netip.MustParsePrefix("10.0.15.1/32")
+			prefixB := netip.MustParsePrefix("10.99.15.1/32")
+			prefixC := netip.MustParsePrefix("10.0.15.3/32")
+
+			createLocalNetwork := func(name string, vni int32, ip netip.Addr, peeredIDs ...int32) (*metalnetv1alpha1.Network, *metalnetv1alpha1.NetworkInterface, netip.Addr) {
+				GinkgoHelper()
+				net := &metalnetv1alpha1.Network{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkSpec{
+						ID:        vni,
+						PeeredIDs: peeredIDs,
+					},
+				}
+				Expect(k8sClient.Create(ctx, net)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, net))).To(Succeed())
+					Expect(networkReconcile(ctx, *net)).To(Succeed())
+				})
+				iface := &metalnetv1alpha1.NetworkInterface{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name + "-iface",
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+						NetworkRef: corev1.LocalObjectReference{Name: net.Name},
+						NodeName:   &testNode,
+						IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+						IPs:        []metalnetv1alpha1.IP{{Addr: ip}},
+					},
+				}
+				Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, iface))).To(Succeed())
+					Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				})
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				Expect(networkReconcile(ctx, *net)).To(Succeed())
+				dpdkIface, err := dpdkClient.GetInterface(ctx, string(iface.UID))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(dpdkIface.Spec.UnderlayRoute).NotTo(BeNil())
+				return net, iface, *dpdkIface.Spec.UnderlayRoute
+			}
+			expectVniInUse := func(vni int32, inUse bool) {
+				GinkgoHelper()
+				vniAvail, err := dpdkClient.GetVni(ctx, uint32(vni), uint8(dpdk.VniType_VNI_IPV4))
+				Expect(err).NotTo(HaveOccurred(), "getting VNI %d", vni)
+				Expect(vniAvail.Spec.InUse).To(Equal(inUse), "availability of VNI %d", vni)
+			}
+			expectRoute := func(vni int32, prefix netip.Prefix, sourceVNI int32, nextHop netip.Addr) {
+				GinkgoHelper()
+				routes, err := dpdkClient.ListRoutes(ctx, uint32(vni))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(routes.Items).To(ContainElement(SatisfyAll(
+					HaveField("Spec.Prefix.String()", prefix.String()),
+					HaveField("Spec.NextHop.VNI", uint32(sourceVNI)),
+					HaveField("Spec.NextHop.IP.String()", nextHop.String()),
+				)), "route in VNI %d", vni)
+			}
+			expectNoRoute := func(vni int32, prefix netip.Prefix) {
+				GinkgoHelper()
+				routes, err := dpdkClient.ListRoutes(ctx, uint32(vni))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(routes.Items).NotTo(ContainElement(
+					HaveField("Spec.Prefix.String()", prefix.String()),
+				), "route in VNI %d", vni)
+			}
+			expectReadyPeerings := func(net *metalnetv1alpha1.Network, peerIDs ...int32) {
+				GinkgoHelper()
+				expectedPeers := make([]uint32, 0, len(peerIDs))
+				expectedStatus := make([]metalnetv1alpha1.NetworkPeeringStatus, 0, len(peerIDs))
+				for _, peerID := range peerIDs {
+					expectedPeers = append(expectedPeers, uint32(peerID))
+					expectedStatus = append(expectedStatus, metalnetv1alpha1.NetworkPeeringStatus{
+						ID: peerID, State: metalnetv1alpha1.NetworkPeeringStateReady,
+					})
+				}
+				peers, _ := metalnetCache.GetPeerVnis(uint32(net.Spec.ID))
+				Expect(peers.UnsortedList()).To(ConsistOf(expectedPeers))
+				Expect(metalnetCache.GetPendingPeeredVNIs(uint32(net.Spec.ID))).To(BeEmpty())
+				Eventually(Object(net)).Should(HaveField("Status.Peerings", ConsistOf(expectedStatus)))
+			}
+			expectSubscriptions := func() {
+				GinkgoHelper()
+				for _, vni := range []int32{vniA, vniB, vniC} {
+					Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(vni))).To(BeTrue(), "subscription to VNI %d", vni)
+				}
+			}
+
+			By("establishing A to B with only A locally available")
+			netA, ifaceA, hopA := createLocalNetwork("peering-mixed-a", vniA, prefixA.Addr(), vniB)
+			expectVniInUse(vniA, true)
+			expectVniInUse(vniB, false)
+			expectVniInUse(vniC, false)
+			expectReadyPeerings(netA, vniB)
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(vniB))).To(BeTrue())
+
+			By("importing B's existing VM route into A")
+			// B has no local interface. As in the first-interface replay test,
+			// use a synthetic announcement-store fixture for remote route data,
+			// not a real local B VM or a second publisher over the wire.
+			destB := metalbond.Destination{Prefix: prefixB}
+			hopB := metalbond.NextHop{
+				TargetAddress: netip.MustParseAddr("::1"),
+				TargetVNI:     mb.VNI(vniB),
+				TargetHopType: mbproto.NextHopType_STANDARD,
+			}
+			DeferCleanup(func(ctx SpecContext) {
+				if metalbondRouteUtil.IsRouteAnnounced(ctx, mb.VNI(vniB), destB, hopB) {
+					Expect(metalbondRouteUtil.WithdrawRoute(ctx, mb.VNI(vniB), destB, hopB)).To(Succeed())
+				}
+			})
+			Expect(metalbondRouteUtil.AnnounceRoute(ctx, mb.VNI(vniB), destB, hopB)).To(Succeed())
+			expectRoute(vniA, prefixB, vniB, hopB.TargetAddress)
+			expectVniInUse(vniB, false)
+
+			By("adding local C with explicit imports from both A and B")
+			// Peerings are directional, not transitive: C must declare B too.
+			netC, ifaceC, hopC := createLocalNetwork("peering-mixed-c", vniC, prefixC.Addr(), vniA, vniB)
+			expectRoute(vniC, prefixA, vniA, hopA)
+			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
+			expectNoRoute(vniA, prefixC)
+
+			By("extending A's peers to B and C without re-announcing B's route")
+			base := netA.DeepCopy()
+			netA.Spec.PeeredIDs = []int32{vniB, vniC}
+			Expect(k8sClient.Patch(ctx, netA, client.MergeFrom(base))).To(Succeed())
+			Expect(networkReconcile(ctx, *netA)).To(Succeed())
+			expectRoute(vniA, prefixB, vniB, hopB.TargetAddress)
+			expectRoute(vniA, prefixC, vniC, hopC)
+			expectRoute(vniC, prefixA, vniA, hopA)
+			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
+			expectReadyPeerings(netA, vniB, vniC)
+			expectReadyPeerings(netC, vniA, vniB)
+			Expect(metalnetCache.GetPeeringVnis(uint32(vniB)).UnsortedList()).To(ConsistOf(uint32(vniA), uint32(vniC)))
+			expectSubscriptions()
+			expectVniInUse(vniA, true)
+			expectVniInUse(vniB, false)
+			expectVniInUse(vniC, true)
+
+			By("deleting A's last interface while keeping the peering specifications")
+			Expect(k8sClient.Delete(ctx, ifaceA)).To(Succeed())
+			Expect(ifaceReconcile(ctx, *ifaceA)).To(Succeed())
+			expectVniInUse(vniA, false)
+			expectVniInUse(vniB, false)
+			expectVniInUse(vniC, true)
+			expectNoRoute(vniC, prefixA)
+			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
+
+			By("purging A's outgoing imports without disrupting C's imports or subscriptions")
+			Expect(networkReconcile(ctx, *netA)).To(Succeed())
+			peersA, _ := metalnetCache.GetPeerVnis(uint32(vniA))
+			Expect(peersA).To(BeEmpty())
+			Expect(metalnetCache.GetPendingPeeredVNIs(uint32(vniA)).UnsortedList()).To(ConsistOf(uint32(vniB), uint32(vniC)))
+			// A must not retain Ready statuses for its purged peerings.
+			Eventually(Object(netA)).Should(HaveField("Status.Peerings", BeEmpty()))
+			Expect(metalnetCache.GetPeeringVnis(uint32(vniB)).UnsortedList()).To(ConsistOf(uint32(vniC)))
+			// Check before reconciling C, so it cannot repair a lost subscription.
+			expectSubscriptions()
+			expectReadyPeerings(netC, vniA, vniB)
+			expectNoRoute(vniC, prefixA)
+			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
+
+			By("preserving C's remaining remote import on subsequent reconciliation")
+			Expect(networkReconcile(ctx, *netC)).To(Succeed())
+			expectReadyPeerings(netC, vniA, vniB)
+			expectNoRoute(vniC, prefixA)
+			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
+			expectSubscriptions()
+			expectVniInUse(vniA, false)
+			expectVniInUse(vniB, false)
+			expectVniInUse(vniC, true)
+			remainingIface, err := dpdkClient.GetInterface(ctx, string(ifaceC.UID))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(remainingIface.Spec.VNI).To(Equal(uint32(vniC)))
+			Expect(remainingIface.Spec.IPv4).NotTo(BeNil())
+			Expect(*remainingIface.Spec.IPv4).To(Equal(prefixC.Addr()))
+
+			By("removing A's remote peering while C still imports B")
+			base = netA.DeepCopy()
+			netA.Spec.PeeredIDs = []int32{vniC}
+			Expect(k8sClient.Patch(ctx, netA, client.MergeFrom(base))).To(Succeed())
+			Expect(networkReconcile(ctx, *netA)).To(Succeed())
+			Expect(metalnetCache.GetPendingPeeredVNIs(uint32(vniA)).UnsortedList()).To(ConsistOf(uint32(vniC)))
+			Expect(metalnetCache.IsVniPeered(uint32(vniB))).To(BeTrue())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(vniB))).To(BeTrue())
+			expectRoute(vniC, prefixB, vniB, hopB.TargetAddress)
+		})
+
+		It("should preserve a remote subscription until its last local peering is removed", func() {
+			const remoteVNI uint32 = 926
+
+			createLocalPeering := func(name string, localVNI int32, ip netip.Addr) *metalnetv1alpha1.Network {
+				GinkgoHelper()
+				localNet := &metalnetv1alpha1.Network{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkSpec{
+						ID:        localVNI,
+						PeeredIDs: []int32{int32(remoteVNI)},
+					},
+				}
+				Expect(k8sClient.Create(ctx, localNet)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(k8sClient.Delete(ctx, localNet)).To(Succeed())
+					Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+				})
+
+				iface := &metalnetv1alpha1.NetworkInterface{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name + "-iface",
+						Namespace: ns.Name,
+					},
+					Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+						NetworkRef: corev1.LocalObjectReference{Name: localNet.Name},
+						NodeName:   &testNode,
+						IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+						IPs: []metalnetv1alpha1.IP{
+							{Addr: ip},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, iface)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					Expect(k8sClient.Delete(ctx, iface)).To(Succeed())
+					Expect(ifaceReconcile(ctx, *iface)).To(Succeed())
+				})
+				Expect(networkReconcile(ctx, *localNet)).To(Succeed())
+				return localNet
+			}
+
+			By("establishing two local VNIs that import the same remote VNI")
+			localA := createLocalPeering("peering-shared-a", 924, netip.MustParseAddr("10.0.11.1"))
+			localC := createLocalPeering("peering-shared-c", 925, netip.MustParseAddr("10.0.12.1"))
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(remoteVNI))).To(BeTrue())
+
+			removePeers := func(network *metalnetv1alpha1.Network) {
+				GinkgoHelper()
+				base := network.DeepCopy()
+				network.Spec.PeeredIDs = nil
+				Expect(k8sClient.Patch(ctx, network, client.MergeFrom(base))).To(Succeed())
+				Expect(networkReconcile(ctx, *network)).To(Succeed())
+			}
+
+			By("keeping the remote subscription while the other local VNI still imports it")
+			removePeers(localC)
+			Expect(metalnetCache.IsVniPeered(remoteVNI)).To(BeTrue())
+			peers, _ := metalnetCache.GetPeerVnis(uint32(localA.Spec.ID))
+			Expect(peers.Has(remoteVNI)).To(BeTrue())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(remoteVNI))).To(BeTrue())
+
+			By("unsubscribing when the last local importer is removed")
+			removePeers(localA)
+			Expect(metalnetCache.IsVniPeered(remoteVNI)).To(BeFalse())
+			Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(remoteVNI))).To(BeFalse())
 		})
 	})
 
@@ -2097,11 +2928,26 @@ var _ = Describe("Negative cases", Label("negative"), func() {
 func networkReconcile(ctx context.Context, network metalnetv1alpha1.Network) error {
 	// error location will always be in the spec that called the helper, and not the helper itself
 	GinkgoHelper()
+	return networkReconcileWithRouteUtil(ctx, network, metalbondRouteUtil)
+}
+
+type replayTrackingRouteUtil struct {
+	metalbond.RouteUtil
+	replayedVnis []mb.VNI
+}
+
+func (r *replayTrackingRouteUtil) GetRoutesForVni(ctx context.Context, vni mb.VNI) error {
+	r.replayedVnis = append(r.replayedVnis, vni)
+	return r.RouteUtil.GetRoutesForVni(ctx, vni)
+}
+
+func networkReconcileWithRouteUtil(ctx context.Context, network metalnetv1alpha1.Network, routeUtil metalbond.RouteUtil) error {
+	GinkgoHelper()
 
 	reconciler := &NetworkReconciler{
 		Client:            k8sClient,
 		DPDK:              dpdkClient,
-		RouteUtil:         metalbondRouteUtil,
+		RouteUtil:         routeUtil,
 		MetalnetCache:     metalnetCache,
 		MetalnetMBClient:  metalnetMBClient,
 		DefaultRouterAddr: &defaultRouterAddr,
