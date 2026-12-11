@@ -259,7 +259,9 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			continue
 		}
 		if !vniAvail.Spec.InUse {
-			c.log.V(1).Info("Local VNI route table not available, skipping", "localVNI", localVNI, "peerVNI", vni)
+			c.log.V(1).Info("Skipping peer route update for unavailable local VNI",
+				"localVNI", localVNI, "sourceVNI", vni, "prefix", dest.Prefix, "add", add,
+			)
 			continue
 		}
 
