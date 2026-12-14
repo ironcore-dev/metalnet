@@ -1994,24 +1994,19 @@ var _ = Describe("Network Interface and LoadBalancer Controller", func() {
 				// Another reconcilition of network object is needed here. Because we dont have event watches in the test environment.
 			})
 
-			It("should update successfully", func() {
-				// Update loadbalancer k8s object
+			It("should report a VIP mismatch without replacing the installed loadbalancer", func() {
 				patchLB := loadBalancer.DeepCopy()
-				patchLB.Spec.IP = metalnetv1alpha1.IP{
-					Addr: netip.MustParseAddr("11.5.5.2"),
-				}
+				patchLB.Spec.IP = metalnetv1alpha1.MustParseIP("11.5.5.2")
 				Expect(k8sClient.Patch(ctx, patchLB, client.MergeFrom(loadBalancer))).To(Succeed())
+				Expect(lbReconcile(ctx, *loadBalancer)).To(MatchError(ContainSubstring("identity mismatch")))
 
-				Expect(lbReconcile(ctx, *loadBalancer)).To(Succeed())
-
-				// Fetch updated k8s loadbalancer object
 				updatedLB := &metalnetv1alpha1.LoadBalancer{}
-				Expect(k8sClient.Get(ctx, client.ObjectKey{
-					Name:      loadBalancer.Name,
-					Namespace: loadBalancer.Namespace,
-				}, updatedLB)).To(Succeed())
-
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(loadBalancer), updatedLB)).To(Succeed())
 				Expect(updatedLB.Spec.IP.Addr.String()).To(Equal("11.5.5.2"))
+				Expect(updatedLB.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateError))
+				installed, err := dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr("11.5.5.1")))
 			})
 		})
 
@@ -2141,24 +2136,19 @@ var _ = Describe("Network Interface and LoadBalancer Controller", func() {
 				// Another reconcilition of network object is needed here. Because we dont have event watches in the test environment.
 			})
 
-			It("should update successfully", func() {
-				// Update loadbalancer k8s object
+			It("should report a VIP mismatch without replacing the installed loadbalancer", func() {
 				patchLB := loadBalancer.DeepCopy()
-				patchLB.Spec.IP = metalnetv1alpha1.IP{
-					Addr: netip.MustParseAddr("dede::2"),
-				}
+				patchLB.Spec.IP = metalnetv1alpha1.MustParseIP("dede::2")
 				Expect(k8sClient.Patch(ctx, patchLB, client.MergeFrom(loadBalancer))).To(Succeed())
+				Expect(lbReconcile(ctx, *loadBalancer)).To(MatchError(ContainSubstring("identity mismatch")))
 
-				Expect(lbReconcile(ctx, *loadBalancer)).To(Succeed())
-
-				// Fetch updated k8s loadbalancer object
 				updatedLB := &metalnetv1alpha1.LoadBalancer{}
-				Expect(k8sClient.Get(ctx, client.ObjectKey{
-					Name:      loadBalancer.Name,
-					Namespace: loadBalancer.Namespace,
-				}, updatedLB)).To(Succeed())
-
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(loadBalancer), updatedLB)).To(Succeed())
 				Expect(updatedLB.Spec.IP.Addr.String()).To(Equal("dede::2"))
+				Expect(updatedLB.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateError))
+				installed, err := dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr("dede::1")))
 			})
 		})
 
