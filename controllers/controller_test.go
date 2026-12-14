@@ -11,19 +11,23 @@ import (
 	. "github.com/ironcore-dev/ironcore/utils/testing"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	. "sigs.k8s.io/controller-runtime/pkg/envtest/komega"
 
+	dpdkapi "github.com/ironcore-dev/dpservice/go/dpservice-go/api"
 	dpdkerrors "github.com/ironcore-dev/dpservice/go/dpservice-go/errors"
 	dpdk "github.com/ironcore-dev/dpservice/go/dpservice-go/proto"
 	mb "github.com/ironcore-dev/metalbond"
 	mbproto "github.com/ironcore-dev/metalbond/pb"
 	metalnetv1alpha1 "github.com/ironcore-dev/metalnet/api/v1alpha1"
+	"github.com/ironcore-dev/metalnet/internal"
 	"github.com/ironcore-dev/metalnet/metalbond"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -2198,6 +2202,99 @@ var _ = Describe("Network Interface and LoadBalancer Controller", func() {
 		})
 	})
 
+	// Regression for the "update" (default) branch of reconcileLBTargets: if a
+	// prior reconcile created the dpservice lbprefix but left the local
+	// LoadBalancerTarget missing (e.g. CreateLoadBalancerPrefix succeeded,
+	// CreateLoadBalancerTarget then failed), the next reconcile finds the
+	// prefix in both dpdkPrefixes and specPrefixes and lands in the default
+	// branch. That branch must idempotently install the missing target, not
+	// just ensure the metalbond route.
+	Context("LoadBalancer target recovery", Label("lb", "lbtarget", "recovery"), func() {
+		targetIPs := func(lbUID string) []string {
+			GinkgoHelper()
+			tl, err := dpdkClient.ListLoadBalancerTargets(ctx, lbUID)
+			Expect(err).NotTo(HaveOccurred())
+			ips := []string{}
+			for _, t := range tl.Items {
+				ips = append(ips, t.Spec.TargetIP.String())
+			}
+			return ips
+		}
+
+		lbPrefixUnderlay := func(nicUID, vipPrefix string) netip.Addr {
+			GinkgoHelper()
+			pl, err := dpdkClient.ListLoadBalancerPrefixes(ctx, nicUID)
+			Expect(err).NotTo(HaveOccurred())
+			for _, p := range pl.Items {
+				if p.Spec.Prefix.String() == vipPrefix {
+					return *p.Spec.UnderlayRoute
+				}
+			}
+			Fail("no lb prefix " + vipPrefix + " found on interface " + nicUID)
+			return netip.Addr{}
+		}
+
+		It("installs a missing local target on the next reconcile when the lbprefix is already present", func() {
+			const vip = "11.8.8.1"
+
+			By("creating an LB and reconciling it")
+			lb := &metalnetv1alpha1.LoadBalancer{
+				ObjectMeta: metav1.ObjectMeta{Name: "rec-lb", Namespace: ns.Name},
+				Spec: metalnetv1alpha1.LoadBalancerSpec{
+					NetworkRef: corev1.LocalObjectReference{Name: "test-network"},
+					LBtype:     "Public",
+					IPFamily:   corev1.IPv4Protocol,
+					IP:         metalnetv1alpha1.IP{Addr: netip.MustParseAddr(vip)},
+					Ports:      []metalnetv1alpha1.LBPort{{Protocol: "TCP", Port: 80}},
+					NodeName:   &testNode,
+				},
+			}
+			Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+			Expect(lbReconcile(ctx, *lb)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "rec-lb"}, lb)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, lb)).To(Succeed())
+				Expect(lbReconcile(ctx, *lb)).To(Succeed())
+			})
+
+			By("creating a backend NIC that is already an LB target (first reconcile creates prefix + target)")
+			nic := &metalnetv1alpha1.NetworkInterface{
+				ObjectMeta: metav1.ObjectMeta{Name: "rec-nic", Namespace: ns.Name},
+				Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+					NetworkRef:          corev1.LocalObjectReference{Name: "test-network"},
+					NodeName:            &testNode,
+					IPFamilies:          []corev1.IPFamily{corev1.IPv4Protocol},
+					IPs:                 []metalnetv1alpha1.IP{{Addr: netip.MustParseAddr("10.0.0.31")}},
+					LoadBalancerTargets: []metalnetv1alpha1.IPPrefix{metalnetv1alpha1.MustParseIPPrefix(vip + "/32")},
+				},
+			}
+			Expect(k8sClient.Create(ctx, nic)).To(Succeed())
+			Expect(ifaceReconcile(ctx, *nic)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "rec-nic"}, nic)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(k8sClient.Delete(ctx, nic)).To(Succeed())
+				Expect(ifaceReconcile(ctx, *nic)).To(Succeed())
+			})
+
+			underlay := lbPrefixUnderlay(string(nic.UID), vip+"/32")
+			Expect(targetIPs(string(lb.UID))).To(ContainElement(underlay.String()))
+
+			By("simulating the failure mode: lbprefix present, local lb target missing")
+			// Delete only the local target, leaving the lbprefix in place. This
+			// mirrors what the state would be if a prior reconcile created the
+			// prefix and then CreateLoadBalancerTarget had failed before retry.
+			_, err := dpdkClient.DeleteLoadBalancerTarget(ctx, string(lb.UID), &underlay)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(targetIPs(string(lb.UID))).NotTo(ContainElement(underlay.String()))
+
+			By("reconciling again — the default branch must reinstall the local target")
+			Expect(ifaceReconcile(ctx, *nic)).To(Succeed())
+
+			By("verifying the local target was restored")
+			Expect(targetIPs(string(lb.UID))).To(ContainElement(underlay.String()))
+		})
+	})
+
 })
 
 var _ = Describe("Negative cases", Label("negative"), func() {
@@ -3036,3 +3133,430 @@ func lbReconcile(ctx context.Context, loadBalancer metalnetv1alpha1.LoadBalancer
 	}
 	return nil
 }
+
+// Prime only installed LBs assigned to this node. Kubernetes-only objects must
+// not claim a cache identity, and reconstruction must not require a Network.
+var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), func() {
+	ctx := SetupContext()
+	ns := SetupTest(ctx)
+
+	BeforeEach(func() {
+		network = &metalnetv1alpha1.Network{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-network", Namespace: ns.Name},
+			Spec:       metalnetv1alpha1.NetworkSpec{ID: 123},
+		}
+		Expect(k8sClient.Create(ctx, network)).To(Succeed())
+		Expect(networkReconcile(ctx, *network)).To(Succeed())
+
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(k8sClient.Delete(ctx, network)).To(Succeed())
+			Expect(networkReconcile(ctx, *network)).To(Succeed())
+		})
+	})
+
+	newLB := func(name, vip string) *metalnetv1alpha1.LoadBalancer {
+		return &metalnetv1alpha1.LoadBalancer{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
+			Spec: metalnetv1alpha1.LoadBalancerSpec{
+				NetworkRef: corev1.LocalObjectReference{Name: "test-network"},
+				LBtype:     "Public",
+				IPFamily:   corev1.IPv4Protocol,
+				IP:         metalnetv1alpha1.IP{Addr: netip.MustParseAddr(vip)},
+				Ports:      []metalnetv1alpha1.LBPort{{Protocol: "TCP", Port: 80}},
+				NodeName:   &testNode,
+			},
+		}
+	}
+
+	freshCache := func() *internal.MetalnetCache {
+		l := ctrl.Log.WithName("prime-test")
+		return internal.NewMetalnetCache(&l)
+	}
+
+	primer := func(c *internal.MetalnetCache) *LoadBalancerReconciler {
+		return &LoadBalancerReconciler{
+			Client:        k8sClient,
+			DPDK:          dpdkClient,
+			MetalnetCache: c,
+			NodeName:      testNode,
+		}
+	}
+
+	It("skips unrealized local LoadBalancers even when their Network exists", func() {
+		lb := newLB("prime-lb-local", "11.7.7.1")
+		Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) { Expect(k8sClient.Delete(ctx, lb)).To(Succeed()) })
+		_, err := dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND)).To(BeTrue())
+
+		c := freshCache()
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		_, ok := c.GetLoadBalancerServer(123, "11.7.7.1")
+		Expect(ok).To(BeFalse(), "an unrealized LB must not claim an installed identity")
+	})
+
+	It("ignores LoadBalancers assigned to other nodes", func() {
+		otherNode := "some-other-host"
+		lb := newLB("prime-lb-remote", "11.7.7.2")
+		lb.Spec.NodeName = &otherNode
+		Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lb))).To(Succeed())
+			_, err := dpdkClient.DeleteLoadBalancer(ctx, string(lb.UID), dpdkerrors.Ignore(dpdkerrors.NOT_FOUND))
+			Expect(err).NotTo(HaveOccurred())
+		})
+		// Seed installed state so this assertion depends on node filtering,
+		// rather than merely on skipping an unrealized Kubernetes object.
+		_, err := dpdkClient.CreateLoadBalancer(ctx, &dpdkapi.LoadBalancer{
+			LoadBalancerMeta: dpdkapi.LoadBalancerMeta{ID: string(lb.UID)},
+			Spec: dpdkapi.LoadBalancerSpec{
+				VNI: 123, LbVipIP: &lb.Spec.IP.Addr,
+				Lbports: []dpdkapi.LBPort{{Protocol: uint32(dpdk.Protocol_value["TCP"]), Port: 80}},
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		c := freshCache()
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+
+		_, ok := c.GetLoadBalancerServer(123, "11.7.7.2")
+		Expect(ok).To(BeFalse(), "LB on another node must not populate this node's cache")
+	})
+
+	It("reconstructs the installed identity when the parent Network is missing", func() {
+		const vip = "11.7.7.4"
+		lb := newLB("prime-lb-no-network", vip)
+		Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lb))).To(Succeed())
+			Expect(lbReconcile(ctx, *lb)).To(Succeed())
+		})
+		Expect(lbReconcile(ctx, *lb)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: lb.Name}, lb)).To(Succeed())
+
+		// Simulate "parent Network gone, dpservice state retained": repoint
+		// the k8s LB at a nonexistent Network. dpservice still holds the LB
+		// under the original VNI (123, from `test-network`).
+		patch := lb.DeepCopy()
+		patch.Spec.NetworkRef = corev1.LocalObjectReference{Name: "does-not-exist"}
+		Expect(k8sClient.Patch(ctx, patch, client.MergeFrom(lb))).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: lb.Name}, lb)).To(Succeed())
+
+		c := freshCache()
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+
+		uid, ok := c.GetLoadBalancerServer(123, vip)
+		Expect(ok).To(BeTrue(), "the installed identity must not depend on the parent Network")
+		Expect(uid).To(Equal(lb.UID))
+	})
+
+	It("skips LoadBalancers whose parent Network and dpservice record are both missing", func() {
+		// Nothing in dpservice, nothing in k8s under the referenced Network name.
+		// No orphan target can exist, so skipping is safe and must not error.
+		lb := newLB("prime-lb-nonet", "11.7.7.3")
+		lb.Spec.NetworkRef = corev1.LocalObjectReference{Name: "does-not-exist"}
+		Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) { Expect(k8sClient.Delete(ctx, lb)).To(Succeed()) })
+
+		c := freshCache()
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+
+		_, ok := c.GetLoadBalancerServer(123, "11.7.7.3")
+		Expect(ok).To(BeFalse())
+	})
+
+})
+
+var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "retained-identity"), func() {
+	ctx := SetupContext()
+	ns := SetupTest(ctx)
+	const localVNI = 951
+	const otherVNI = 952
+	const vip = "11.9.10.1"
+	const otherVIP = "11.9.10.2"
+	var (
+		localNetwork  *metalnetv1alpha1.Network
+		localCache    *internal.MetalnetCache
+		localMBClient *metalbond.MetalnetClient
+		localRoutes   *metalbond.MBRouteUtil
+		lbReconciler  *LoadBalancerReconciler
+		nicReconciler *NetworkInterfaceReconciler
+	)
+
+	reconcileObject := func(ctx context.Context, r reconcile.Reconciler, obj client.Object) error {
+		GinkgoHelper()
+		for range 10 {
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			if err != nil || res.RequeueAfter == 0 {
+				return err
+			}
+		}
+		return fmt.Errorf("reconciliation of %s did not settle", obj.GetName())
+	}
+
+	// Isolate announcements and callbacks from the suite's connected Metalbond
+	// client. Replacing this runtime simulates empty in-memory state after a
+	// restart, while retaining real Kubernetes and dpservice objects. No peers
+	// are attached: these tests do not exercise Metalbond wire delivery.
+	resetRuntime := func() {
+		log := ctrl.Log.WithName("lb-retained-identity-test")
+		localCache = internal.NewMetalnetCache(&log)
+		localMBClient = metalbond.NewMetalnetClient(&log, dpdkClient, localCache, &defaultRouterAddr, metalbond.ClientOptions{})
+		instance := mb.NewMetalBond(mb.Config{KeepaliveInterval: 3}, localMBClient)
+		localMBClient.SetMetalBond(instance)
+		localRoutes = metalbond.NewMBRouteUtil(instance)
+		lbReconciler.MetalnetCache, nicReconciler.MetalnetCache = localCache, localCache
+		lbReconciler.RouteUtil, nicReconciler.RouteUtil = localRoutes, localRoutes
+	}
+
+	makeNetwork := func(name string, vni int32) *metalnetv1alpha1.Network {
+		GinkgoHelper()
+		net := &metalnetv1alpha1.Network{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
+			Spec:       metalnetv1alpha1.NetworkSpec{ID: vni},
+		}
+		Expect(k8sClient.Create(ctx, net)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, net))).To(Succeed())
+		})
+		return net
+	}
+
+	makeLB := func(name, ip string, net *metalnetv1alpha1.Network) *metalnetv1alpha1.LoadBalancer {
+		GinkgoHelper()
+		lb := &metalnetv1alpha1.LoadBalancer{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
+			Spec: metalnetv1alpha1.LoadBalancerSpec{
+				NetworkRef: corev1.LocalObjectReference{Name: net.Name}, NodeName: &testNode,
+				LBtype: metalnetv1alpha1.LoadBalancerTypePublic, IPFamily: corev1.IPv4Protocol,
+				IP:    metalnetv1alpha1.MustParseIP(ip),
+				Ports: []metalnetv1alpha1.LBPort{{Protocol: "TCP", Port: 80}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lb))).To(Succeed())
+			Expect(reconcileObject(ctx, lbReconciler, lb)).To(Succeed())
+		})
+		Expect(reconcileObject(ctx, lbReconciler, lb)).To(Succeed())
+		return lb
+	}
+
+	addTarget := func(lb *metalnetv1alpha1.LoadBalancer, underlay netip.Addr) {
+		GinkgoHelper()
+		_, err := dpdkClient.CreateLoadBalancerTarget(ctx, &dpdkapi.LoadBalancerTarget{
+			LoadBalancerTargetMeta: dpdkapi.LoadBalancerTargetMeta{LoadbalancerID: string(lb.UID)},
+			Spec:                   dpdkapi.LoadBalancerTargetSpec{TargetIP: &underlay},
+		})
+		Expect(err).NotTo(HaveOccurred())
+	}
+
+	assertTargets := func(lb *metalnetv1alpha1.LoadBalancer, expected ...netip.Addr) {
+		GinkgoHelper()
+		targets, err := dpdkClient.ListLoadBalancerTargets(ctx, string(lb.UID))
+		Expect(err).NotTo(HaveOccurred())
+		ips := make([]netip.Addr, 0, len(targets.Items))
+		for _, target := range targets.Items {
+			ips = append(ips, *target.Spec.TargetIP)
+		}
+		Expect(ips).To(ConsistOf(expected))
+	}
+
+	BeforeEach(func() {
+		lbReconciler = &LoadBalancerReconciler{
+			Client: k8sClient, EventRecorder: events.NewFakeRecorder(10), DPDK: dpdkClient,
+			NodeName: testNode, PublicVNI: int(defaultRouterAddr.PublicVNI), EnableIPv6Support: true,
+		}
+		nicReconciler = &NetworkInterfaceReconciler{
+			Client: k8sClient, EventRecorder: events.NewFakeRecorder(10), DPDK: dpdkClient,
+			NodeName: testNode, PublicVNI: int(defaultRouterAddr.PublicVNI), EnableIPv6Support: true,
+			NetFnsManager: netFnsManager,
+		}
+		resetRuntime()
+		localNetwork = makeNetwork("retained-network", localVNI)
+	})
+
+	// Simulate retained DPDK targets and an empty post-restart cache. Priming must
+	// enable a direct withdrawal callback to remove only the selected target,
+	// before LB reconciliation. Targets are synthetic; no wire delivery is tested.
+	It("withdraws a retained target after priming before the first LB reconciliation", func() {
+		lb := makeLB("retained-lb", vip, localNetwork)
+		withdrawn := netip.MustParseAddr("2001:db8:525::1")
+		remaining := netip.MustParseAddr("2001:db8:525::2")
+		By("seeding synthetic pre-existing remote target data, not remote VM interfaces")
+		addTarget(lb, withdrawn)
+		addTarget(lb, remaining)
+		assertTargets(lb, withdrawn, remaining)
+
+		By("restarting only the in-memory runtime and priming without reconciling the LB")
+		resetRuntime()
+		_, ok := localCache.GetLoadBalancerServer(localVNI, vip)
+		Expect(ok).To(BeFalse())
+		Expect(lbReconciler.PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		uid, ok := localCache.GetLoadBalancerServer(localVNI, vip)
+		Expect(ok).To(BeTrue())
+		Expect(uid).To(Equal(lb.UID))
+		assertTargets(lb, withdrawn, remaining)
+
+		By("delivering the withdrawal directly to the new Metalbond client callback")
+		Expect(localMBClient.RemoveRoute(localVNI, mb.Destination{
+			IPVersion: mb.IPV4, Prefix: netip.MustParsePrefix(vip + "/32"),
+		}, mb.NextHop{
+			Type: mbproto.NextHopType_LOADBALANCER_TARGET, TargetAddress: withdrawn,
+		})).To(Succeed())
+		assertTargets(lb, remaining)
+		installed, err := dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(installed.ID).To(Equal(string(lb.UID)))
+		Expect(installed.Spec.VNI).To(Equal(uint32(localVNI)))
+		Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr(vip)))
+	})
+
+	// Cover both cleanup paths with valid, empty and wrong-UID caches. Remove
+	// only the matching VNI/VIP's target, prefix and announcement; preserve other
+	// LBs and release the finalizer on NIC deletion.
+	DescribeTable("cleans up local LB targets", func(deleteNIC bool, cacheState string) {
+		GinkgoHelper()
+		lb := makeLB("cleanup-lb", vip, localNetwork)
+		differentVIP := makeLB("cleanup-other-vip", otherVIP, localNetwork)
+		anotherNetwork := makeNetwork("cleanup-other-network", otherVNI)
+		differentVNI := makeLB("cleanup-other-vni", vip, anotherNetwork)
+		prefix := netip.MustParsePrefix(vip + "/32")
+		nic := &metalnetv1alpha1.NetworkInterface{
+			ObjectMeta: metav1.ObjectMeta{Name: "cleanup-nic", Namespace: ns.Name},
+			Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+				NetworkRef: corev1.LocalObjectReference{Name: localNetwork.Name}, NodeName: &testNode,
+				IPFamilies:          []corev1.IPFamily{corev1.IPv4Protocol},
+				IPs:                 []metalnetv1alpha1.IP{metalnetv1alpha1.MustParseIP("10.0.20.1")},
+				LoadBalancerTargets: []metalnetv1alpha1.IPPrefix{{Prefix: prefix}},
+			},
+		}
+		if !deleteNIC {
+			nic.Spec.LoadBalancerTargets = nil
+		}
+		Expect(k8sClient.Create(ctx, nic)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nic))).To(Succeed())
+			Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		})
+		Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		if !deleteNIC {
+			By("attaching the target to an already-existing NIC")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nic), nic)).To(Succeed())
+			base := nic.DeepCopy()
+			nic.Spec.LoadBalancerTargets = []metalnetv1alpha1.IPPrefix{{Prefix: prefix}}
+			Expect(k8sClient.Patch(ctx, nic, client.MergeFrom(base))).To(Succeed())
+			Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		}
+		prefixes, err := dpdkClient.ListLoadBalancerPrefixes(ctx, string(nic.UID))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prefixes.Items).To(HaveLen(1))
+		underlay := *prefixes.Items[0].Spec.UnderlayRoute
+		assertTargets(lb, underlay)
+
+		// Synthetic targets with the same underlay make an incorrectly selected
+		// LB observable: cleanup must match both the VNI and the VIP.
+		addTarget(differentVIP, underlay)
+		addTarget(differentVNI, underlay)
+		dest := metalbond.Destination{Prefix: prefix}
+		hop := metalbond.NextHop{TargetAddress: underlay, TargetHopType: mbproto.NextHopType_LOADBALANCER_TARGET}
+		Expect(localRoutes.IsRouteAnnounced(ctx, localVNI, dest, hop)).To(BeTrue())
+
+		By("preparing NIC cleanup with a " + cacheState + " LB cache")
+		if cacheState != "valid" {
+			log := ctrl.Log.WithName("nic-cleanup-cache-test")
+			nicReconciler.MetalnetCache = internal.NewMetalnetCache(&log)
+			if cacheState == "wrong-UID" {
+				Expect(nicReconciler.MetalnetCache.AddLoadBalancerServer(localVNI, vip, differentVIP.UID)).To(Succeed())
+			}
+		} else {
+			uid, ok := nicReconciler.MetalnetCache.GetLoadBalancerServer(localVNI, vip)
+			Expect(ok).To(BeTrue())
+			Expect(uid).To(Equal(lb.UID))
+		}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nic), nic)).To(Succeed())
+		if deleteNIC {
+			Expect(k8sClient.Delete(ctx, nic)).To(Succeed())
+		} else {
+			base := nic.DeepCopy()
+			nic.Spec.LoadBalancerTargets = nil
+			Expect(k8sClient.Patch(ctx, nic, client.MergeFrom(base))).To(Succeed())
+		}
+		Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+
+		By("checking that only the intended target and announcement were removed")
+		assertTargets(lb)
+		assertTargets(differentVIP, underlay)
+		assertTargets(differentVNI, underlay)
+		Expect(localRoutes.IsRouteAnnounced(ctx, localVNI, dest, hop)).To(BeFalse())
+		if deleteNIC {
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(nic), &metalnetv1alpha1.NetworkInterface{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "NIC finalizer must be released")
+			_, err = dpdkClient.GetInterface(ctx, string(nic.UID))
+			Expect(dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND)).To(BeTrue())
+		} else {
+			prefixes, err := dpdkClient.ListLoadBalancerPrefixes(ctx, string(nic.UID))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(prefixes.Items).To(BeEmpty())
+			_, err = dpdkClient.GetInterface(ctx, string(nic.UID))
+			Expect(err).NotTo(HaveOccurred(), "dropping a target must preserve the NIC")
+		}
+	},
+		Entry("target removed with a valid cache", false, "valid"),
+		Entry("target removed with an empty cache", false, "empty"),
+		Entry("target removed with a wrong-UID cache", false, "wrong-UID"),
+		Entry("NIC deleted with a valid cache", true, "valid"),
+		Entry("NIC deleted with an empty cache", true, "empty"),
+		Entry("NIC deleted with a wrong-UID cache", true, "wrong-UID"),
+	)
+
+	// With desired VIP B but installed VIP A, deletion must withdraw A's hop,
+	// remove the LB/cache entry and release its finalizer, preserving another
+	// LB advertising A from a different VNI.
+	It("deletes the installed LB frontend after its desired VIP changes", func() {
+		lb := makeLB("delete-installed-lb", vip, localNetwork)
+		anotherNetwork := makeNetwork("delete-other-network", otherVNI)
+		otherLB := makeLB("delete-other-lb", vip, anotherNetwork)
+		installed, err := dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(err).NotTo(HaveOccurred())
+		otherInstalled, err := dpdkClient.GetLoadBalancer(ctx, string(otherLB.UID))
+		Expect(err).NotTo(HaveOccurred())
+		oldDest := metalbond.Destination{Prefix: netip.MustParsePrefix(vip + "/32")}
+		newDest := metalbond.Destination{Prefix: netip.MustParsePrefix(otherVIP + "/32")}
+		oldHop := metalbond.NextHop{TargetAddress: *installed.Spec.UnderlayRoute}
+		otherHop := metalbond.NextHop{TargetAddress: *otherInstalled.Spec.UnderlayRoute}
+		publicVNI := metalbond.VNI(defaultRouterAddr.PublicVNI)
+		Expect(localRoutes.IsRouteAnnounced(ctx, publicVNI, oldDest, oldHop)).To(BeTrue())
+		Expect(localRoutes.IsRouteAnnounced(ctx, publicVNI, oldDest, otherHop)).To(BeTrue())
+
+		By("changing only the Kubernetes VIP, leaving the installed frontend unchanged")
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lb), lb)).To(Succeed())
+		base := lb.DeepCopy()
+		lb.Spec.IP = metalnetv1alpha1.MustParseIP(otherVIP)
+		Expect(k8sClient.Patch(ctx, lb, client.MergeFrom(base))).To(Succeed())
+		uid, ok := localCache.GetLoadBalancerServer(localVNI, vip)
+		Expect(ok).To(BeTrue())
+		Expect(uid).To(Equal(lb.UID))
+		Expect(localRoutes.IsRouteAnnounced(ctx, publicVNI, newDest, oldHop)).To(BeFalse())
+
+		By("deleting the LB without reconciling the VIP change")
+		Expect(k8sClient.Delete(ctx, lb)).To(Succeed())
+		Expect(reconcileObject(ctx, lbReconciler, lb)).To(Succeed())
+		Expect(localRoutes.IsRouteAnnounced(ctx, publicVNI, oldDest, oldHop)).To(BeFalse())
+		Expect(localRoutes.IsRouteAnnounced(ctx, publicVNI, newDest, oldHop)).To(BeFalse())
+		Expect(localRoutes.IsRouteAnnounced(ctx, publicVNI, oldDest, otherHop)).To(BeTrue())
+		_, err = dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND)).To(BeTrue())
+		err = k8sClient.Get(ctx, client.ObjectKeyFromObject(lb), &metalnetv1alpha1.LoadBalancer{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "LB finalizer must be released")
+		_, ok = localCache.GetLoadBalancerServer(localVNI, vip)
+		Expect(ok).To(BeFalse())
+		_, ok = localCache.GetLoadBalancerServer(localVNI, otherVIP)
+		Expect(ok).To(BeFalse())
+		uid, ok = localCache.GetLoadBalancerServer(otherVNI, vip)
+		Expect(ok).To(BeTrue())
+		Expect(uid).To(Equal(otherLB.UID))
+		_, err = dpdkClient.GetLoadBalancer(ctx, string(otherLB.UID))
+		Expect(err).NotTo(HaveOccurred(), "another LB with the same VIP must be preserved")
+	})
+})
