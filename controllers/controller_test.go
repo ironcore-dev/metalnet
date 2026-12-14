@@ -2975,6 +2975,7 @@ func ifaceReconcile(ctx context.Context, networkInterface metalnetv1alpha1.Netwo
 		EventRecorder:     events.NewFakeRecorder(10),
 		DPDK:              dpdkClient,
 		RouteUtil:         metalbondRouteUtil,
+		MetalnetCache:     metalnetCache,
 		NodeName:          testNode,
 		NetFnsManager:     netFnsManager,
 		PublicVNI:         int(defaultRouterAddr.PublicVNI),
