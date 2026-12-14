@@ -20,6 +20,7 @@ type MetalnetCache struct {
 	mtxPeeredVnis     sync.RWMutex
 	mtxPeeredPrefix   sync.RWMutex
 	mtxPendingReplays sync.RWMutex
+	mtxLBServers      sync.RWMutex
 	log               *logr.Logger
 }
 
@@ -135,6 +136,8 @@ func (c *MetalnetCache) GetPendingPeeredVNIs(vni uint32) sets.Set[uint32] {
 }
 
 func (c *MetalnetCache) AddLoadBalancerServer(vni uint32, ip string, uid types.UID) error {
+	c.mtxLBServers.Lock()
+	defer c.mtxLBServers.Unlock()
 	if _, exists := c.lbServerMap[vni]; !exists {
 		c.lbServerMap[vni] = make(map[string]types.UID)
 	}
@@ -143,6 +146,8 @@ func (c *MetalnetCache) AddLoadBalancerServer(vni uint32, ip string, uid types.U
 }
 
 func (c *MetalnetCache) RemoveLoadBalancerServer(ip string, uid types.UID) error {
+	c.mtxLBServers.Lock()
+	defer c.mtxLBServers.Unlock()
 	for _, innerMap := range c.lbServerMap {
 		for keyIp, value := range innerMap {
 			if ip == keyIp && value == uid {
@@ -154,6 +159,8 @@ func (c *MetalnetCache) RemoveLoadBalancerServer(ip string, uid types.UID) error
 }
 
 func (c *MetalnetCache) GetLoadBalancerServer(vni uint32, ip string) (types.UID, bool) {
+	c.mtxLBServers.RLock()
+	defer c.mtxLBServers.RUnlock()
 	innerMap, exists := c.lbServerMap[vni]
 	if !exists {
 		return "", false
