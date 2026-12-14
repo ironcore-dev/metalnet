@@ -138,6 +138,12 @@ func (c *MetalnetCache) GetPendingPeeredVNIs(vni uint32) sets.Set[uint32] {
 func (c *MetalnetCache) AddLoadBalancerServer(vni uint32, ip string, uid types.UID) error {
 	c.mtxLBServers.Lock()
 	defer c.mtxLBServers.Unlock()
+
+	if existingUID, ok := c.lbServerMap[vni][ip]; ok && existingUID == uid {
+		return nil
+	}
+	// A UID identifies one installed LB. Discard any old VNI/VIP aliases.
+	c.removeLoadBalancerServer(uid)
 	if _, exists := c.lbServerMap[vni]; !exists {
 		c.lbServerMap[vni] = make(map[string]types.UID)
 	}
@@ -145,17 +151,24 @@ func (c *MetalnetCache) AddLoadBalancerServer(vni uint32, ip string, uid types.U
 	return nil
 }
 
-func (c *MetalnetCache) RemoveLoadBalancerServer(ip string, uid types.UID) error {
+func (c *MetalnetCache) RemoveLoadBalancerServer(uid types.UID) error {
 	c.mtxLBServers.Lock()
 	defer c.mtxLBServers.Unlock()
-	for _, innerMap := range c.lbServerMap {
-		for keyIp, value := range innerMap {
-			if ip == keyIp && value == uid {
+	c.removeLoadBalancerServer(uid)
+	return nil
+}
+
+func (c *MetalnetCache) removeLoadBalancerServer(uid types.UID) {
+	for vni, innerMap := range c.lbServerMap {
+		for ip, value := range innerMap {
+			if value == uid {
 				delete(innerMap, ip)
 			}
 		}
+		if len(innerMap) == 0 {
+			delete(c.lbServerMap, vni)
+		}
 	}
-	return nil
 }
 
 func (c *MetalnetCache) GetLoadBalancerServer(vni uint32, ip string) (types.UID, bool) {

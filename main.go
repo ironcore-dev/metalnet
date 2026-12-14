@@ -453,7 +453,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err = (&controllers.LoadBalancerReconciler{
+	lbReconciler := &controllers.LoadBalancerReconciler{
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		EventRecorder:     mgr.GetEventRecorder("loadbalancer"),
@@ -463,11 +463,21 @@ func main() {
 		NodeName:          nodeName,
 		PublicVNI:         publicVNI,
 		EnableIPv6Support: enableIPv6Support,
-	}).SetupWithManager(mgr, mgr.GetCache()); err != nil {
+	}
+	if err = lbReconciler.SetupWithManager(mgr, mgr.GetCache()); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "LoadBalancer")
 		os.Exit(1)
 	}
 	//+kubebuilder:scaffold:builder
+
+	// Prime the cache of installed local LBs BEFORE the manager starts so
+	// target installation/replay can find them regardless of reconcile order.
+	// Kubernetes selects the local UIDs; dpservice supplies their actual VNI
+	// and VIP. Use the API reader because the manager's cache is not started.
+	if err := lbReconciler.PrimeLoadBalancerCache(context.Background(), mgr.GetAPIReader()); err != nil {
+		setupLog.Error(err, "unable to prime LB cache")
+		os.Exit(1)
+	}
 
 	var dpChecker healthz.Checker = func(_ *http.Request) error {
 		uuid, err := dpdkProtoClient.CheckInitialized(context.Background(), &dpdkproto.CheckInitializedRequest{})
