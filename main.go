@@ -438,6 +438,7 @@ func main() {
 		Scheme:                      mgr.GetScheme(),
 		DPDK:                        dpdkclient.NewClient(dpdkProtoClient),
 		RouteUtil:                   metalbondRouteUtil,
+		MetalnetCache:               metalnetCache,
 		NetFnsManager:               netFnsManager,
 		PfToVfOffset:                pfToVfOffset,
 		SysFS:                       sysFS,
