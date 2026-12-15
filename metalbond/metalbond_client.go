@@ -85,12 +85,10 @@ func (c *MetalnetClient) addLocalRoute(destVni mb.VNI, vni mb.VNI, dest mb.Desti
 			return nil
 		}
 
-		if c.config.PreferredNetwork != nil {
-			targetAddress := net.ParseIP(hop.TargetAddress.String())
-			if !c.config.PreferredNetwork.Contains(targetAddress) {
-				c.log.V(1).Info(fmt.Sprintf("LB target %s is not in preferred network %s, ignoring...", targetAddress, c.config.PreferredNetwork))
-				return nil
-			}
+		if c.config.PreferredNetwork != nil && !c.config.PreferredNetwork.Contains(net.IP(hop.TargetAddress.AsSlice())) {
+			c.log.V(1).Info("Skipping LB target outside preferred network",
+				"vni", vni, "vip", ip, "target", hop.TargetAddress, "preferredNetwork", c.config.PreferredNetwork)
+			return nil
 		}
 
 		if _, err := c.dpdk.CreateLoadBalancerTarget(ctx, &dpdk.LoadBalancerTarget{

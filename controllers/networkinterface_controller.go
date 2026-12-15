@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -82,9 +83,10 @@ type NetworkInterfaceReconciler struct {
 
 	Scheme *runtime.Scheme
 
-	DPDK          dpdkclient.Client
-	RouteUtil     metalbond.RouteUtil
-	MetalnetCache *internal.MetalnetCache
+	DPDK             dpdkclient.Client
+	RouteUtil        metalbond.RouteUtil
+	MetalnetCache    *internal.MetalnetCache
+	PreferredNetwork *net.IPNet
 
 	NetFnsManager *netfns.Manager
 	SysFS         sysfs.FS
@@ -459,6 +461,27 @@ func (r *NetworkInterfaceReconciler) deleteDPDKfwRuleIDIfExists(ctx context.Cont
 	); err != nil {
 		return fmt.Errorf("error deleting firewall rule: %w", err)
 	}
+	return nil
+}
+
+func (r *NetworkInterfaceReconciler) ensureLocalLBTargetIfAllowed(ctx context.Context, log logr.Logger, vni uint32, vip, underlay netip.Addr) error {
+	if r.PreferredNetwork != nil && !r.PreferredNetwork.Contains(net.IP(underlay.AsSlice())) {
+		log.V(1).Info("Skipping local LB target outside preferred network",
+			"vni", vni, "vip", vip, "target", underlay, "preferredNetwork", r.PreferredNetwork)
+		return nil
+	}
+	uid, ok := r.MetalnetCache.GetLoadBalancerServer(vni, vip.String())
+	if !ok {
+		log.V(1).Info("Skipping local LB target without a registered loadbalancer", "vni", vni, "vip", vip)
+		return nil
+	}
+	if _, err := r.DPDK.CreateLoadBalancerTarget(ctx, &dpdk.LoadBalancerTarget{
+		LoadBalancerTargetMeta: dpdk.LoadBalancerTargetMeta{LoadbalancerID: string(uid)},
+		Spec:                   dpdk.LoadBalancerTargetSpec{TargetIP: &underlay},
+	}, dpdkerrors.Ignore(dpdkerrors.ALREADY_EXISTS)); err != nil {
+		return err
+	}
+	log.V(1).Info("Ensured local dpdk lb target exists", "vni", vni, "vip", vip, "target", underlay, "uid", uid)
 	return nil
 }
 
@@ -1146,16 +1169,10 @@ func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log
 					return err
 				}
 
-				// Install THIS node's backend into its own LB table.
-				if uid, ok := r.MetalnetCache.GetLoadBalancerServer(vni, prefix.Addr().String()); ok {
-					if _, err := r.DPDK.CreateLoadBalancerTarget(ctx, &dpdk.LoadBalancerTarget{
-						LoadBalancerTargetMeta: dpdk.LoadBalancerTargetMeta{LoadbalancerID: string(uid)},
-						Spec:                   dpdk.LoadBalancerTargetSpec{TargetIP: resPrefix.Spec.UnderlayRoute},
-					}, dpdkerrors.Ignore(dpdkerrors.ALREADY_EXISTS)); err != nil {
-						return err
-					}
+				log.V(1).Info("Ensured dpdk lb prefix exists")
+				if err := r.ensureLocalLBTargetIfAllowed(ctx, log, vni, prefix.Addr(), *resPrefix.Spec.UnderlayRoute); err != nil {
+					return err
 				}
-				log.V(1).Info("Ensured dpdk lb prefix and local lb target exist")
 
 				log.V(1).Info("Ensuring metalbond lb target route exists")
 				if err := r.announceLBTargetRouteIfNotExists(ctx, vni, prefix, *resPrefix.Spec.UnderlayRoute); err != nil {
@@ -1177,15 +1194,9 @@ func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log
 				// prefix on both sides and lands here, so this branch must
 				// idempotently ensure the target too. ALREADY_EXISTS is the
 				// normal steady-state outcome.
-				if uid, ok := r.MetalnetCache.GetLoadBalancerServer(vni, prefix.Addr().String()); ok {
-					if _, err := r.DPDK.CreateLoadBalancerTarget(ctx, &dpdk.LoadBalancerTarget{
-						LoadBalancerTargetMeta: dpdk.LoadBalancerTargetMeta{LoadbalancerID: string(uid)},
-						Spec:                   dpdk.LoadBalancerTargetSpec{TargetIP: &underlayRoute},
-					}, dpdkerrors.Ignore(dpdkerrors.ALREADY_EXISTS)); err != nil {
-						return err
-					}
+				if err := r.ensureLocalLBTargetIfAllowed(ctx, log, vni, prefix.Addr(), underlayRoute); err != nil {
+					return err
 				}
-				log.V(1).Info("Ensured local dpdk lb target exists")
 
 				log.V(1).Info("Ensuring metalbond lb target route exists")
 

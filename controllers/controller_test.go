@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 
 	. "github.com/ironcore-dev/ironcore/utils/testing"
@@ -3291,12 +3292,13 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 	const vip = "11.9.10.1"
 	const otherVIP = "11.9.10.2"
 	var (
-		localNetwork  *metalnetv1alpha1.Network
-		localCache    *internal.MetalnetCache
-		localMBClient *metalbond.MetalnetClient
-		localRoutes   *metalbond.MBRouteUtil
-		lbReconciler  *LoadBalancerReconciler
-		nicReconciler *NetworkInterfaceReconciler
+		localNetwork     *metalnetv1alpha1.Network
+		localCache       *internal.MetalnetCache
+		localMBClient    *metalbond.MetalnetClient
+		localRoutes      *metalbond.MBRouteUtil
+		lbReconciler     *LoadBalancerReconciler
+		nicReconciler    *NetworkInterfaceReconciler
+		preferredNetwork *net.IPNet
 	)
 
 	reconcileObject := func(ctx context.Context, r reconcile.Reconciler, obj client.Object) error {
@@ -3317,12 +3319,15 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 	resetRuntime := func() {
 		log := ctrl.Log.WithName("lb-retained-identity-test")
 		localCache = internal.NewMetalnetCache(&log)
-		localMBClient = metalbond.NewMetalnetClient(&log, dpdkClient, localCache, &defaultRouterAddr, metalbond.ClientOptions{})
+		localMBClient = metalbond.NewMetalnetClient(&log, dpdkClient, localCache, &defaultRouterAddr, metalbond.ClientOptions{
+			PreferredNetwork: preferredNetwork,
+		})
 		instance := mb.NewMetalBond(mb.Config{KeepaliveInterval: 3}, localMBClient)
 		localMBClient.SetMetalBond(instance)
 		localRoutes = metalbond.NewMBRouteUtil(instance)
 		lbReconciler.MetalnetCache, nicReconciler.MetalnetCache = localCache, localCache
 		lbReconciler.RouteUtil, nicReconciler.RouteUtil = localRoutes, localRoutes
+		nicReconciler.PreferredNetwork = preferredNetwork
 	}
 
 	makeNetwork := func(name string, vni int32) *metalnetv1alpha1.Network {
@@ -3388,6 +3393,7 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 			NodeName: testNode, PublicVNI: int(defaultRouterAddr.PublicVNI), EnableIPv6Support: true,
 			NetFnsManager: netFnsManager,
 		}
+		preferredNetwork = nil
 		resetRuntime()
 		localNetwork = makeNetwork("retained-network", localVNI)
 	})
@@ -3428,11 +3434,90 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr(vip)))
 	})
 
+	// Both creation branches must filter backend underlays, not IPv4 VIPs, while
+	// retaining prefixes and announcements. Configure the callback identically
+	// so replay cannot mask a direct-installation policy bypass.
+	DescribeTable("filters local LB target installation", func(existingPrefix bool, cidr string, allowed bool) {
+		if cidr != "" {
+			var err error
+			_, preferredNetwork, err = net.ParseCIDR(cidr)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		resetRuntime()
+		lb := makeLB("filtered-lb", vip, localNetwork)
+		prefix := netip.MustParsePrefix(vip + "/32")
+		nic := &metalnetv1alpha1.NetworkInterface{
+			ObjectMeta: metav1.ObjectMeta{Name: "filtered-nic", Namespace: ns.Name},
+			Spec: metalnetv1alpha1.NetworkInterfaceSpec{
+				NetworkRef: corev1.LocalObjectReference{Name: localNetwork.Name}, NodeName: &testNode,
+				IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol},
+				IPs:        []metalnetv1alpha1.IP{metalnetv1alpha1.MustParseIP("10.0.20.2")},
+			},
+		}
+		Expect(k8sClient.Create(ctx, nic)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nic))).To(Succeed())
+			Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		})
+		Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		if existingPrefix {
+			// Reproduce a retained prefix with its local target still missing.
+			_, err := dpdkClient.CreateLoadBalancerPrefix(ctx, &dpdkapi.LoadBalancerPrefix{
+				LoadBalancerPrefixMeta: dpdkapi.LoadBalancerPrefixMeta{InterfaceID: string(nic.UID)},
+				Spec:                   dpdkapi.LoadBalancerPrefixSpec{Prefix: prefix},
+			})
+			Expect(err).NotTo(HaveOccurred())
+		}
+		assertTargets(lb)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nic), nic)).To(Succeed())
+		base := nic.DeepCopy()
+		nic.Spec.LoadBalancerTargets = []metalnetv1alpha1.IPPrefix{{Prefix: prefix}}
+		Expect(k8sClient.Patch(ctx, nic, client.MergeFrom(base))).To(Succeed())
+		Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		prefixes, err := dpdkClient.ListLoadBalancerPrefixes(ctx, string(nic.UID))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prefixes.Items).To(HaveLen(1))
+		Expect(prefixes.Items[0].Spec.Prefix).To(Equal(prefix))
+		underlay := *prefixes.Items[0].Spec.UnderlayRoute
+		Expect(underlay.Is6()).To(BeTrue())
+		assertInstalled := func() {
+			GinkgoHelper()
+			if allowed {
+				assertTargets(lb, underlay)
+			} else {
+				assertTargets(lb)
+			}
+		}
+		assertInstalled()
+		Expect(localRoutes.IsRouteAnnounced(ctx, localVNI, metalbond.Destination{Prefix: prefix}, metalbond.NextHop{
+			TargetAddress: underlay, TargetHopType: mbproto.NextHopType_LOADBALANCER_TARGET,
+		})).To(BeTrue())
+		Expect(localMBClient.AddRoute(localVNI, mb.Destination{IPVersion: mb.IPV4, Prefix: prefix}, mb.NextHop{
+			Type: mbproto.NextHopType_LOADBALANCER_TARGET, TargetAddress: underlay,
+		})).To(Succeed())
+		assertInstalled()
+		Expect(reconcileObject(ctx, nicReconciler, nic)).To(Succeed())
+		assertInstalled()
+	},
+		Entry("new prefix without a filter", false, "", true),
+		Entry("new prefix with a matching filter", false, "::/0", true),
+		Entry("new prefix with an excluding filter", false, "0.0.0.0/0", false),
+		Entry("existing prefix without a filter", true, "", true),
+		Entry("existing prefix with a matching filter", true, "::/0", true),
+		Entry("existing prefix with an excluding filter", true, "0.0.0.0/0", false),
+	)
+
 	// Clean two prefixes with valid, empty and wrong-UID caches, preserving other
-	// LBs. NIC deletion must share one LB listing; a failed lookup must preserve
-	// targets, announcements, prefixes and the finalizer until a successful retry.
-	DescribeTable("cleans up local LB targets", func(deleteNIC bool, cacheState string, failLookup bool) {
+	// LBs. NIC deletion must share one LB listing; lookup errors remain retryable,
+	// and a filter excluding retained targets must never prevent their deletion.
+	DescribeTable("cleans up local LB targets", func(deleteNIC bool, cacheState string, failLookup, excludeTargets bool) {
 		GinkgoHelper()
+		if excludeTargets {
+			var err error
+			_, preferredNetwork, err = net.ParseCIDR("0.0.0.0/0")
+			Expect(err).NotTo(HaveOccurred())
+			resetRuntime()
+		}
 		lb := makeLB("cleanup-lb", vip, localNetwork)
 		secondLB := makeLB("cleanup-second-lb", "11.9.10.3", localNetwork)
 		differentVIP := makeLB("cleanup-other-vip", otherVIP, localNetwork)
@@ -3477,6 +3562,16 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		Expect(underlays).To(HaveKey(prefix))
 		Expect(underlays).To(HaveKey(secondPrefix))
 		underlay := underlays[prefix]
+		if excludeTargets {
+			// Synthetic retained targets model installation under an earlier,
+			// permissive policy; neither deletion path may filter them now.
+			Expect(preferredNetwork.Contains(net.IP(underlay.AsSlice()))).To(BeFalse())
+			Expect(preferredNetwork.Contains(net.IP(underlays[secondPrefix].AsSlice()))).To(BeFalse())
+			assertTargets(lb)
+			assertTargets(secondLB)
+			addTarget(lb, underlay)
+			addTarget(secondLB, underlays[secondPrefix])
+		}
 		assertTargets(lb, underlay)
 		assertTargets(secondLB, underlays[secondPrefix])
 
@@ -3567,13 +3662,15 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		Expect(nicReconciler.deleteLBTargets(ctx, ctrl.Log, nic, localVNI)).To(Succeed())
 		Expect(tracker.listCalls).To(BeZero())
 	},
-		Entry("target removed with a valid cache", false, "valid", false),
-		Entry("target removed with an empty cache", false, "empty", false),
-		Entry("target removed with a wrong-UID cache", false, "wrong-UID", false),
-		Entry("NIC deleted with a valid cache", true, "valid", false),
-		Entry("NIC deleted with an empty cache", true, "empty", false),
-		Entry("NIC deleted with a wrong-UID cache", true, "wrong-UID", false),
-		Entry("NIC deletion retries after an LB lookup failure", true, "empty", true),
+		Entry("target removed with a valid cache", false, "valid", false, false),
+		Entry("target removed with an empty cache", false, "empty", false, false),
+		Entry("target removed with a wrong-UID cache", false, "wrong-UID", false, false),
+		Entry("NIC deleted with a valid cache", true, "valid", false, false),
+		Entry("NIC deleted with an empty cache", true, "empty", false, false),
+		Entry("NIC deleted with a wrong-UID cache", true, "wrong-UID", false, false),
+		Entry("NIC deletion retries after an LB lookup failure", true, "empty", true, false),
+		Entry("target removed despite an excluding filter", false, "valid", false, true),
+		Entry("NIC deleted despite an excluding filter", true, "valid", false, true),
 	)
 
 	// With desired VIP B but installed VIP A, deletion must withdraw A's hop,
