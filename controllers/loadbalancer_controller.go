@@ -66,9 +66,10 @@ type LoadBalancerReconciler struct {
 // target operations on cache misses; skipped withdrawals can leave stale targets.
 //
 // Kubernetes selects the LBs assigned to this node; dpservice provides their
-// installed VNI/VIP, which may differ from desired state. LBs not yet installed
-// are skipped; other lookup errors are returned. Priming does not reconcile VIP
-// changes or remove orphan targets.
+// installed VNI/VIP. Matching VIPs are cached. An outdated VIP is withdrawn and
+// deleted so the controller can recreate it after startup. LBs not yet
+// installed are skipped; other lookup errors are returned. Priming does not
+// remove unowned or orphaned dpservice LBs.
 func (r *LoadBalancerReconciler) PrimeLoadBalancerCache(ctx context.Context, reader client.Reader) error {
 	log := ctrl.LoggerFrom(ctx).WithName("prime-lb-cache")
 
@@ -83,14 +84,28 @@ func (r *LoadBalancerReconciler) PrimeLoadBalancerCache(ctx context.Context, rea
 		if !isLoadBalancerAssignedToNode(lb, r.NodeName) {
 			continue
 		}
-		// Desired state may have changed while dpservice retained the old LB.
-		// Only its installed identity can identify the targets to clean up.
 		dpLB, err := r.DPDK.GetLoadBalancer(ctx, string(lb.UID))
 		if err != nil {
 			if dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND) {
 				continue
 			}
 			return fmt.Errorf("get dpdk loadbalancer %s during cache priming: %w", lb.UID, err)
+		}
+		if dpLB.Spec.LbVipIP == nil {
+			return fmt.Errorf("dpdk loadbalancer %s has no VIP", lb.UID)
+		}
+
+		// The installed VNI is expected to match the parent Network.Spec.ID;
+		// priming need not fetch the Network to reconstruct this identity.
+		if *dpLB.Spec.LbVipIP != lb.Spec.IP.Addr {
+			log.Info("Replacing installed LB with outdated VIP during cache priming",
+				"namespace", lb.Namespace, "loadbalancer", lb.Name, "uid", lb.UID,
+				"installedVNI", dpLB.Spec.VNI, "installedVIP", dpLB.Spec.LbVipIP, "desiredVIP", lb.Spec.IP.Addr)
+			if err := r.deleteLoadBalancer(ctx, log, lb, dpLB.Spec.VNI, *dpLB.Spec.LbVipIP, *dpLB.Spec.UnderlayRoute); err != nil {
+				return fmt.Errorf("replace outdated dpdk loadbalancer %s/%s uid=%s during cache priming: %w",
+					lb.Namespace, lb.Name, lb.UID, err)
+			}
+			continue
 		}
 		if err := r.cacheLoadBalancer(dpLB); err != nil {
 			return err
@@ -329,7 +344,7 @@ func (r *LoadBalancerReconciler) reconcile(ctx context.Context, log logr.Logger,
 	log.V(1).Info("Got network", "NetworkKey", networkKey, "VNI", vni)
 
 	log.V(1).Info("Applying loadbalancer")
-	underlayRoute, err := r.applyLoadBalancer(ctx, log, lb, vni)
+	underlayRoute, replaced, err := r.applyLoadBalancer(ctx, log, lb, vni)
 	if err != nil {
 		if err := r.patchStatus(ctx, lb, func() {
 			lb.Status = metalnetv1alpha1.LoadBalancerStatus{
@@ -339,6 +354,11 @@ func (r *LoadBalancerReconciler) reconcile(ctx context.Context, log logr.Logger,
 			log.Error(err, "Error patching loadbalancer status")
 		}
 		return ctrl.Result{}, fmt.Errorf("error applying loadbalancer: %w", err)
+	}
+	if replaced {
+		// A future reconciliation creates and announces the desired identity.
+		// Keep the finalizer and leave status as an observation of the old result.
+		return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
 	}
 	log.V(1).Info("Applied loadbalancer", "UnderlayRoute", underlayRoute)
 
@@ -352,12 +372,12 @@ func (r *LoadBalancerReconciler) reconcile(ctx context.Context, log logr.Logger,
 	return ctrl.Result{}, nil
 }
 
-func (r *LoadBalancerReconciler) applyLoadBalancer(ctx context.Context, log logr.Logger, lb *metalnetv1alpha1.LoadBalancer, vni uint32) (netip.Addr, error) {
+func (r *LoadBalancerReconciler) applyLoadBalancer(ctx context.Context, log logr.Logger, lb *metalnetv1alpha1.LoadBalancer, vni uint32) (netip.Addr, bool, error) {
 	log.V(1).Info("Getting dpdk loadbalancer")
 	lbalancer, err := r.DPDK.GetLoadBalancer(ctx, string(lb.UID))
 	if err != nil {
 		if !dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND) {
-			return netip.Addr{}, fmt.Errorf("error getting dpdk loadbalancer: %w", err)
+			return netip.Addr{}, false, fmt.Errorf("error getting dpdk loadbalancer: %w", err)
 		}
 
 		var ports []dpdk.LBPort
@@ -380,43 +400,61 @@ func (r *LoadBalancerReconciler) applyLoadBalancer(ctx context.Context, log logr
 			},
 		})
 		if err != nil {
-			return netip.Addr{}, fmt.Errorf("error creating dpdk loadbalancer: %w", err)
+			return netip.Addr{}, false, fmt.Errorf("error creating dpdk loadbalancer: %w", err)
 		}
 		log.V(1).Info("Caching installed loadbalancer", "vni", lbalancer.Spec.VNI, "ip", lbalancer.Spec.LbVipIP, "uid", lb.UID)
 		if err := r.cacheLoadBalancer(lbalancer); err != nil {
-			return netip.Addr{}, fmt.Errorf("error adding dpdk loadbalancer to internal cache: %w", err)
+			return netip.Addr{}, false, fmt.Errorf("error adding dpdk loadbalancer to internal cache: %w", err)
+		}
+		if lbalancer.Spec.UnderlayRoute == nil {
+			return netip.Addr{}, false, fmt.Errorf("created dpdk loadbalancer %s has no underlay route", lb.UID)
 		}
 		log.V(1).Info("Adding loadbalancer route if not exists")
 		if err := r.addLoadBalancerRouteIfNotExists(ctx, lb, *lbalancer.Spec.UnderlayRoute, vni); err != nil {
-			return netip.Addr{}, err
+			return netip.Addr{}, false, err
 		}
 		log.V(1).Info("Added loadbalancer route if not existed")
-		return *lbalancer.Spec.UnderlayRoute, nil
+		// Targets may have been announced while the replacement LB was absent.
+		// Replay known routes after caching it so eligible targets are installed.
+		if err := r.RouteUtil.GetRoutesForVni(ctx, metalbond.VNI(vni)); err != nil {
+			return netip.Addr{}, false, err
+		}
+		return *lbalancer.Spec.UnderlayRoute, false, nil
 	}
 
 	log.V(1).Info("DPDK loadbalancer exists")
 	log.V(1).Info("Caching installed loadbalancer", "vni", lbalancer.Spec.VNI, "ip", lbalancer.Spec.LbVipIP, "uid", lb.UID)
 	if err := r.cacheLoadBalancer(lbalancer); err != nil {
-		return netip.Addr{}, fmt.Errorf("error adding dpdk loadbalancer to internal cache: %w", err)
+		return netip.Addr{}, false, fmt.Errorf("error adding dpdk loadbalancer to internal cache: %w", err)
 	}
-	// Retain the installed identity, but do not advertise the desired frontend
-	// or report Ready when dpservice still serves a different VNI/VIP.
+	if lbalancer.Spec.LbVipIP == nil || lbalancer.Spec.UnderlayRoute == nil {
+		return netip.Addr{}, false, fmt.Errorf("dpdk loadbalancer %s has incomplete identity or underlay", lb.UID)
+	}
 	if lbalancer.Spec.VNI != vni || *lbalancer.Spec.LbVipIP != lb.Spec.IP.Addr {
-		return netip.Addr{}, fmt.Errorf("dpdk loadbalancer %s identity mismatch: installed vni=%d vip=%s, desired vni=%d vip=%s; VNI/VIP changes require recreating the loadbalancer",
-			lb.UID, lbalancer.Spec.VNI, lbalancer.Spec.LbVipIP, vni, lb.Spec.IP.Addr)
+		log.Info("Replacing installed LB with outdated identity",
+			"namespace", lb.Namespace, "loadbalancer", lb.Name, "uid", lb.UID,
+			"installedVNI", lbalancer.Spec.VNI, "installedVIP", lbalancer.Spec.LbVipIP,
+			"desiredVNI", vni, "desiredVIP", lb.Spec.IP.Addr)
+		if err := r.deleteLoadBalancer(ctx, log, lb, lbalancer.Spec.VNI, *lbalancer.Spec.LbVipIP, *lbalancer.Spec.UnderlayRoute); err != nil {
+			return netip.Addr{}, false, fmt.Errorf("replace outdated dpdk loadbalancer %s: %w", lb.UID, err)
+		}
+		if err := r.MetalnetCache.RemoveLoadBalancerServer(lb.UID); err != nil {
+			return netip.Addr{}, false, fmt.Errorf("error deleting dpdk loadbalancer from internal cache: %w", err)
+		}
+		return netip.Addr{}, true, nil
 	}
 	log.V(1).Info("Adding loadbalancer route if not exists")
 	if err := r.addLoadBalancerRouteIfNotExists(ctx, lb, *lbalancer.Spec.UnderlayRoute, vni); err != nil {
-		return netip.Addr{}, err
+		return netip.Addr{}, false, err
 	}
 	log.V(1).Info("Added loadbalancer route if not existed")
 
 	// Since it can not be ensured that we have not missed loadbalancer targets we ask for vni routes
 	log.V(1).Info("Get routes and add possibly missing route at the first place", "vni", vni)
 	if err := r.RouteUtil.GetRoutesForVni(ctx, metalbond.VNI(vni)); err != nil {
-		return netip.Addr{}, err
+		return netip.Addr{}, false, err
 	}
-	return *lbalancer.Spec.UnderlayRoute, nil
+	return *lbalancer.Spec.UnderlayRoute, false, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

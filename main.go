@@ -476,6 +476,8 @@ func main() {
 	// target installation/replay can find them regardless of reconcile order.
 	// Kubernetes selects the local UIDs; dpservice supplies their actual VNI
 	// and VIP. Use the API reader because the manager's cache is not started.
+	// TODO: to simplify the complexity caused by the cache consistency ensuring
+	//       mechanism, it is worthy of considering removing the lbserver cache.
 	if err := lbReconciler.PrimeLoadBalancerCache(context.Background(), mgr.GetAPIReader()); err != nil {
 		setupLog.Error(err, "unable to prime LB cache")
 		os.Exit(1)
