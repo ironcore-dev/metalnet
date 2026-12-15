@@ -2001,19 +2001,29 @@ var _ = Describe("Network Interface and LoadBalancer Controller", func() {
 				// Another reconcilition of network object is needed here. Because we dont have event watches in the test environment.
 			})
 
-			It("should report a VIP mismatch without replacing the installed loadbalancer", func() {
+			It("should replace the installed loadbalancer after a VIP update", func() {
+				installed, err := dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
+				Expect(err).NotTo(HaveOccurred())
+				oldDestination := metalbond.Destination{Prefix: NetIPAddrPrefix(*installed.Spec.LbVipIP)}
+				oldHop := metalbond.NextHop{TargetAddress: *installed.Spec.UnderlayRoute}
+				Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, metalbond.VNI(defaultRouterAddr.PublicVNI), oldDestination, oldHop)).To(BeTrue())
 				patchLB := loadBalancer.DeepCopy()
 				patchLB.Spec.IP = metalnetv1alpha1.MustParseIP("11.5.5.2")
 				Expect(k8sClient.Patch(ctx, patchLB, client.MergeFrom(loadBalancer))).To(Succeed())
-				Expect(lbReconcile(ctx, *loadBalancer)).To(MatchError(ContainSubstring("identity mismatch")))
+				Expect(lbReconcile(ctx, *loadBalancer)).To(Succeed())
 
 				updatedLB := &metalnetv1alpha1.LoadBalancer{}
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(loadBalancer), updatedLB)).To(Succeed())
 				Expect(updatedLB.Spec.IP.Addr.String()).To(Equal("11.5.5.2"))
-				Expect(updatedLB.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateError))
-				installed, err := dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
+				Expect(updatedLB.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateReady))
+				Expect(updatedLB.Finalizers).To(ContainElement(loadBalancerFinalizer))
+				installed, err = dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
 				Expect(err).NotTo(HaveOccurred())
-				Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr("11.5.5.1")))
+				Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr("11.5.5.2")))
+				Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, metalbond.VNI(defaultRouterAddr.PublicVNI), oldDestination, oldHop)).To(BeFalse())
+				newDestination := metalbond.Destination{Prefix: NetIPAddrPrefix(*installed.Spec.LbVipIP)}
+				newHop := metalbond.NextHop{TargetAddress: *installed.Spec.UnderlayRoute}
+				Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, metalbond.VNI(defaultRouterAddr.PublicVNI), newDestination, newHop)).To(BeTrue())
 			})
 		})
 
@@ -2143,19 +2153,29 @@ var _ = Describe("Network Interface and LoadBalancer Controller", func() {
 				// Another reconcilition of network object is needed here. Because we dont have event watches in the test environment.
 			})
 
-			It("should report a VIP mismatch without replacing the installed loadbalancer", func() {
+			It("should replace the installed loadbalancer after a VIP update", func() {
+				installed, err := dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
+				Expect(err).NotTo(HaveOccurred())
+				oldDestination := metalbond.Destination{Prefix: NetIPAddrPrefix(*installed.Spec.LbVipIP)}
+				oldHop := metalbond.NextHop{TargetAddress: *installed.Spec.UnderlayRoute}
+				Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, metalbond.VNI(defaultRouterAddr.PublicVNI), oldDestination, oldHop)).To(BeTrue())
 				patchLB := loadBalancer.DeepCopy()
 				patchLB.Spec.IP = metalnetv1alpha1.MustParseIP("dede::2")
 				Expect(k8sClient.Patch(ctx, patchLB, client.MergeFrom(loadBalancer))).To(Succeed())
-				Expect(lbReconcile(ctx, *loadBalancer)).To(MatchError(ContainSubstring("identity mismatch")))
+				Expect(lbReconcile(ctx, *loadBalancer)).To(Succeed())
 
 				updatedLB := &metalnetv1alpha1.LoadBalancer{}
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(loadBalancer), updatedLB)).To(Succeed())
 				Expect(updatedLB.Spec.IP.Addr.String()).To(Equal("dede::2"))
-				Expect(updatedLB.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateError))
-				installed, err := dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
+				Expect(updatedLB.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateReady))
+				Expect(updatedLB.Finalizers).To(ContainElement(loadBalancerFinalizer))
+				installed, err = dpdkClient.GetLoadBalancer(ctx, string(loadBalancer.UID))
 				Expect(err).NotTo(HaveOccurred())
-				Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr("dede::1")))
+				Expect(*installed.Spec.LbVipIP).To(Equal(netip.MustParseAddr("dede::2")))
+				Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, metalbond.VNI(defaultRouterAddr.PublicVNI), oldDestination, oldHop)).To(BeFalse())
+				newDestination := metalbond.Destination{Prefix: NetIPAddrPrefix(*installed.Spec.LbVipIP)}
+				newHop := metalbond.NextHop{TargetAddress: *installed.Spec.UnderlayRoute}
+				Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, metalbond.VNI(defaultRouterAddr.PublicVNI), newDestination, newHop)).To(BeTrue())
 			})
 		})
 
@@ -3151,8 +3171,8 @@ func lbReconcile(ctx context.Context, loadBalancer metalnetv1alpha1.LoadBalancer
 	return nil
 }
 
-// Prime only installed LBs assigned to this node. Kubernetes-only objects must
-// not claim a cache identity, and reconstruction must not require a Network.
+// Prime installed LBs assigned to this node and replace outdated identities.
+// Kubernetes-only objects must not claim a cache identity.
 var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), func() {
 	ctx := SetupContext()
 	ns := SetupTest(ctx)
@@ -3194,8 +3214,10 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 		return &LoadBalancerReconciler{
 			Client:        k8sClient,
 			DPDK:          dpdkClient,
+			RouteUtil:     metalbondRouteUtil,
 			MetalnetCache: c,
 			NodeName:      testNode,
+			PublicVNI:     int(defaultRouterAddr.PublicVNI),
 		}
 	}
 
@@ -3238,6 +3260,92 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 
 		_, ok := c.GetLoadBalancerServer(123, "11.7.7.2")
 		Expect(ok).To(BeFalse(), "LB on another node must not populate this node's cache")
+	})
+
+	It("replaces a retained LB after its VIP changes without touching another VNI", func() {
+		const oldVIP = "11.7.7.5"
+		const newVIP = "11.7.7.6"
+		lb := newLB("prime-lb-updated", oldVIP)
+		Expect(k8sClient.Create(ctx, lb)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lb))).To(Succeed())
+			Expect(lbReconcile(ctx, *lb)).To(Succeed())
+		})
+		Expect(lbReconcile(ctx, *lb)).To(Succeed())
+		oldInstalled, err := dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(err).NotTo(HaveOccurred())
+		networkRoute := metalbond.VNI(defaultRouterAddr.PublicVNI)
+		oldDestination := metalbond.Destination{Prefix: netip.MustParsePrefix(oldVIP + "/32")}
+		oldHop := metalbond.NextHop{TargetAddress: *oldInstalled.Spec.UnderlayRoute}
+		Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, networkRoute, oldDestination, oldHop)).To(BeTrue())
+		// Synthetic retained targets exercise complete installed-LB removal;
+		// no remote VM creation or Metalbond wire delivery is tested here.
+		for _, suffix := range []string{"1", "2"} {
+			target := netip.MustParseAddr("2001:db8:525::" + suffix)
+			_, err := dpdkClient.CreateLoadBalancerTarget(ctx, &dpdkapi.LoadBalancerTarget{
+				LoadBalancerTargetMeta: dpdkapi.LoadBalancerTargetMeta{LoadbalancerID: string(lb.UID)},
+				Spec:                   dpdkapi.LoadBalancerTargetSpec{TargetIP: &target},
+			})
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		otherNetwork := &metalnetv1alpha1.Network{
+			ObjectMeta: metav1.ObjectMeta{Name: "prime-other-network", Namespace: ns.Name},
+			Spec:       metalnetv1alpha1.NetworkSpec{ID: 456},
+		}
+		Expect(k8sClient.Create(ctx, otherNetwork)).To(Succeed())
+		other := newLB("prime-other-lb", oldVIP)
+		other.Spec.NetworkRef = corev1.LocalObjectReference{Name: otherNetwork.Name}
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		otherInstalled, err := dpdkClient.CreateLoadBalancer(ctx, &dpdkapi.LoadBalancer{
+			LoadBalancerMeta: dpdkapi.LoadBalancerMeta{ID: string(other.UID)},
+			Spec: dpdkapi.LoadBalancerSpec{
+				VNI: 456, LbVipIP: &other.Spec.IP.Addr,
+				Lbports: []dpdkapi.LBPort{{Protocol: uint32(dpdk.Protocol_value["TCP"]), Port: 80}},
+			},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		otherHop := metalbond.NextHop{TargetAddress: *otherInstalled.Spec.UnderlayRoute}
+		Expect(metalbondRouteUtil.AnnounceRoute(ctx, networkRoute, oldDestination, otherHop)).To(Succeed())
+		DeferCleanup(func(ctx SpecContext) {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, other))).To(Succeed())
+			_, err := dpdkClient.DeleteLoadBalancer(ctx, string(other.UID), dpdkerrors.Ignore(dpdkerrors.NOT_FOUND))
+			Expect(err).NotTo(HaveOccurred())
+			err = metalbondRouteUtil.WithdrawRoute(ctx, networkRoute, oldDestination, otherHop)
+			Expect(metalbond.IgnoreNextHopNotFoundError(err)).NotTo(HaveOccurred())
+		})
+
+		base := lb.DeepCopy()
+		lb.Spec.IP = metalnetv1alpha1.MustParseIP(newVIP)
+		Expect(k8sClient.Patch(ctx, lb, client.MergeFrom(base))).To(Succeed())
+		c := freshCache()
+		r := primer(c)
+		Expect(r.PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		_, err = dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND)).To(BeTrue())
+		Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, networkRoute, oldDestination, oldHop)).To(BeFalse())
+		Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, networkRoute, oldDestination, otherHop)).To(BeTrue())
+		_, err = dpdkClient.GetLoadBalancer(ctx, string(other.UID))
+		Expect(err).NotTo(HaveOccurred())
+		uid, ok := c.GetLoadBalancerServer(456, oldVIP)
+		Expect(ok).To(BeTrue())
+		Expect(uid).To(Equal(other.UID))
+		_, ok = c.GetLoadBalancerServer(123, oldVIP)
+		Expect(ok).To(BeFalse())
+		_, ok = c.GetLoadBalancerServer(123, newVIP)
+		Expect(ok).To(BeFalse(), "reconciliation, not priming, installs the desired LB")
+
+		Expect(lbReconcile(ctx, *lb)).To(Succeed())
+		desired, err := dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(desired.Spec.VNI).To(Equal(uint32(123)))
+		Expect(*desired.Spec.LbVipIP).To(Equal(netip.MustParseAddr(newVIP)))
+		newDestination := metalbond.Destination{Prefix: netip.MustParsePrefix(newVIP + "/32")}
+		newHop := metalbond.NextHop{TargetAddress: *desired.Spec.UnderlayRoute}
+		Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, networkRoute, newDestination, newHop)).To(BeTrue())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lb), lb)).To(Succeed())
+		Expect(lb.Status.State).To(Equal(metalnetv1alpha1.LoadBalancerStateReady))
+		Expect(lb.Finalizers).To(ContainElement(loadBalancerFinalizer))
 	})
 
 	It("reconstructs the installed identity when the parent Network is missing", func() {
