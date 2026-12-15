@@ -3171,6 +3171,14 @@ func lbReconcile(ctx context.Context, loadBalancer metalnetv1alpha1.LoadBalancer
 	return nil
 }
 
+type testAPIReaderProvider struct {
+	client.Reader
+}
+
+func (p testAPIReaderProvider) GetAPIReader() client.Reader {
+	return p.Reader
+}
+
 // Prime installed LBs assigned to this node and replace outdated identities.
 // Kubernetes-only objects must not claim a cache identity.
 var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), func() {
@@ -3229,7 +3237,7 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 		Expect(dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND)).To(BeTrue())
 
 		c := freshCache()
-		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, testAPIReaderProvider{Reader: k8sClient})).To(Succeed())
 		_, ok := c.GetLoadBalancerServer(123, "11.7.7.1")
 		Expect(ok).To(BeFalse(), "an unrealized LB must not claim an installed identity")
 	})
@@ -3256,7 +3264,7 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 		Expect(err).NotTo(HaveOccurred())
 
 		c := freshCache()
-		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, testAPIReaderProvider{Reader: k8sClient})).To(Succeed())
 
 		_, ok := c.GetLoadBalancerServer(123, "11.7.7.2")
 		Expect(ok).To(BeFalse(), "LB on another node must not populate this node's cache")
@@ -3320,7 +3328,7 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 		Expect(k8sClient.Patch(ctx, lb, client.MergeFrom(base))).To(Succeed())
 		c := freshCache()
 		r := primer(c)
-		Expect(r.PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		Expect(r.PrimeLoadBalancerCache(ctx, testAPIReaderProvider{Reader: k8sClient})).To(Succeed())
 		_, err = dpdkClient.GetLoadBalancer(ctx, string(lb.UID))
 		Expect(dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NOT_FOUND)).To(BeTrue())
 		Expect(metalbondRouteUtil.IsRouteAnnounced(ctx, networkRoute, oldDestination, oldHop)).To(BeFalse())
@@ -3368,7 +3376,7 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: lb.Name}, lb)).To(Succeed())
 
 		c := freshCache()
-		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, testAPIReaderProvider{Reader: k8sClient})).To(Succeed())
 
 		uid, ok := c.GetLoadBalancerServer(123, vip)
 		Expect(ok).To(BeTrue(), "the installed identity must not depend on the parent Network")
@@ -3384,7 +3392,7 @@ var _ = Describe("LoadBalancer cache prime", Label("lb", "lbtarget", "prime"), f
 		DeferCleanup(func(ctx SpecContext) { Expect(k8sClient.Delete(ctx, lb)).To(Succeed()) })
 
 		c := freshCache()
-		Expect(primer(c).PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		Expect(primer(c).PrimeLoadBalancerCache(ctx, testAPIReaderProvider{Reader: k8sClient})).To(Succeed())
 
 		_, ok := c.GetLoadBalancerServer(123, "11.7.7.3")
 		Expect(ok).To(BeFalse())
@@ -3522,7 +3530,7 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		resetRuntime()
 		_, ok := localCache.GetLoadBalancerServer(localVNI, vip)
 		Expect(ok).To(BeFalse())
-		Expect(lbReconciler.PrimeLoadBalancerCache(ctx, k8sClient)).To(Succeed())
+		Expect(lbReconciler.PrimeLoadBalancerCache(ctx, testAPIReaderProvider{Reader: k8sClient})).To(Succeed())
 		uid, ok := localCache.GetLoadBalancerServer(localVNI, vip)
 		Expect(ok).To(BeTrue())
 		Expect(uid).To(Equal(lb.UID))

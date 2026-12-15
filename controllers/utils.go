@@ -10,6 +10,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
+type apiReaderProvider interface {
+	GetAPIReader() client.Reader
+}
+
 func filterByNodePredicate(nodeName string) predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {

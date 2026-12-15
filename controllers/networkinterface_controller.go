@@ -472,7 +472,7 @@ func (r *NetworkInterfaceReconciler) ensureLocalLBTargetIfAllowed(ctx context.Co
 	}
 	uid, ok := r.MetalnetCache.GetLoadBalancerServer(vni, vip.String())
 	if !ok {
-		log.V(1).Info("Skipping local LB target without a registered loadbalancer", "vni", vni, "vip", vip)
+		log.V(1).Info("Skipping local load-balancer target without a registered load-balancer", "vni", vni, "vip", vip, "target", underlay)
 		return nil
 	}
 	if _, err := r.DPDK.CreateLoadBalancerTarget(ctx, &dpdk.LoadBalancerTarget{
@@ -481,7 +481,7 @@ func (r *NetworkInterfaceReconciler) ensureLocalLBTargetIfAllowed(ctx context.Co
 	}, dpdkerrors.Ignore(dpdkerrors.ALREADY_EXISTS)); err != nil {
 		return err
 	}
-	log.V(1).Info("Ensured local dpdk lb target exists", "vni", vni, "vip", vip, "target", underlay, "uid", uid)
+	log.V(1).Info("Ensured local load-balancer backend in dpservice", "vni", vni, "vip", vip, "target", underlay, "uid", uid)
 	return nil
 }
 
@@ -1102,7 +1102,7 @@ func getUnderlayRouteFromPrefixesList(list []dpdk.Prefix, searchPrefix netip.Pre
 }
 
 func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log logr.Logger, vni uint32, nic *metalnetv1alpha1.NetworkInterface) error {
-	log.V(1).Info("Listing lb targets")
+	log.V(1).Info("Listing load-balancer prefixes")
 	list, err := r.DPDK.ListLoadBalancerPrefixes(ctx, string(nic.UID))
 	if err != nil {
 		return fmt.Errorf("error listing lb targets: %w", err)
@@ -1126,10 +1126,10 @@ func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log
 	var errs []error
 	for _, prefix := range allPrefixes {
 		if err := func() error {
-			log := log.WithValues("LB Target", prefix)
+			log := log.WithValues("prefix", prefix)
 			switch {
 			case dpdkPrefixes.Has(prefix) && !specPrefixes.Has(prefix):
-				log.V(1).Info("Delete lb target")
+				log.V(1).Info("Removing retained load-balancer target prefix")
 				underlayRoute, err := getUnderlayRouteFromPrefixesList(list.Items, prefix)
 				if err != nil {
 					return err
@@ -1139,28 +1139,26 @@ func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log
 				// using this backend, (2) withdraw the metalbond announcement
 				// so remote nodes stop using it, (3) only then delete the
 				// dpservice lbprefix.
-				log.V(1).Info("Deleting local dpdk lb target")
+				log.V(1).Info("Deleting local load-balancer backend from dpservice", "vni", vni, "target", underlayRoute)
 				if err := r.deleteLocalLBTargetIfExists(ctx, vni, prefix.Addr(), underlayRoute); err != nil {
 					return err
 				}
-				log.V(1).Info("Deleted local dpdk lb target")
 
-				log.V(1).Info("Withdrawing metalbond lb target route")
+				log.V(1).Info("Withdrawing load-balancer target announcement", "vni", vni, "target", underlayRoute)
 				if err := r.withdrawLBTargetRouteIfExists(ctx, vni, prefix, underlayRoute); err != nil {
 					return err
 				}
-				log.V(1).Info("Withdrew metalbond lb target route")
 
-				log.V(1).Info("Deleting dpdk lb prefix")
+				log.V(1).Info("Deleting dpservice load-balancer prefix")
 				if err := r.deleteDPDKLBPrefixIfExists(ctx, nic.UID, prefix); err != nil {
 					return err
 				}
-				log.V(1).Info("Deleted dpdk lb prefix")
+
 				return nil
 			case specPrefixes.Has(prefix) && !dpdkPrefixes.Has(prefix):
-				log.V(1).Info("Create lb target")
+				log.V(1).Info("Adding load-balancer target prefix")
 
-				log.V(1).Info("Creating dpdk lb prefix")
+				log.V(1).Info("Creating dpservice load-balancer prefix")
 				resPrefix, err := r.DPDK.CreateLoadBalancerPrefix(ctx, &dpdk.LoadBalancerPrefix{
 					LoadBalancerPrefixMeta: dpdk.LoadBalancerPrefixMeta{InterfaceID: string(nic.UID)},
 					Spec:                   dpdk.LoadBalancerPrefixSpec{Prefix: prefix},
@@ -1169,36 +1167,32 @@ func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log
 					return err
 				}
 
-				log.V(1).Info("Ensured dpdk lb prefix exists")
 				if err := r.ensureLocalLBTargetIfAllowed(ctx, log, vni, prefix.Addr(), *resPrefix.Spec.UnderlayRoute); err != nil {
 					return err
 				}
 
-				log.V(1).Info("Ensuring metalbond lb target route exists")
+				log.V(1).Info("Ensuring load-balancer target announcement", "vni", vni, "target", *resPrefix.Spec.UnderlayRoute)
 				if err := r.announceLBTargetRouteIfNotExists(ctx, vni, prefix, *resPrefix.Spec.UnderlayRoute); err != nil {
 					return err
 				}
-				log.V(1).Info("Ensured metalbond lb target route exists")
 				return nil
 			default:
-				log.V(1).Info("Update lb target")
+				log.V(1).Info("Ensuring retained load-balancer target prefix")
 				underlayRoute, err := getUnderlayRouteFromPrefixesList(list.Items, prefix)
 				if err != nil {
 					return err
 				}
 
-				// The lbprefix already exists in dpservice, but the local lb
-				// target may not. The create branch above can leave this state
-				// behind if CreateLoadBalancerPrefix succeeds and the following
-				// CreateLoadBalancerTarget fails — the next reconcile sees the
-				// prefix on both sides and lands here, so this branch must
-				// idempotently ensure the target too. ALREADY_EXISTS is the
-				// normal steady-state outcome.
+				// The prefix can already exist in dpservice while its local backend
+				// is missing. The create branch can fail in ensureLocalLBTargetIfAllowed
+				// after creating the prefix, or a restart can leave the same partial
+				// state. Idempotently ensure both the backend and its announcement;
+				// ALREADY_EXISTS is the normal steady-state outcome.
 				if err := r.ensureLocalLBTargetIfAllowed(ctx, log, vni, prefix.Addr(), underlayRoute); err != nil {
 					return err
 				}
 
-				log.V(1).Info("Ensuring metalbond lb target route exists")
+				log.V(1).Info("Ensuring load-balancer target announcement", "vni", vni, "target", underlayRoute)
 
 				dest := metalbond.Destination{
 					Prefix: prefix,
@@ -1216,7 +1210,6 @@ func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log
 				} else {
 					log.V(1).Info("Metalbond route already announced")
 				}
-				log.V(1).Info("Ensured metalbond lb target route exists")
 				return nil
 			}
 		}(); err != nil {
@@ -1537,7 +1530,6 @@ func (r *NetworkInterfaceReconciler) delete(ctx context.Context, log logr.Logger
 	if err := r.deleteLBTargets(ctx, log, nic, vni); err != nil {
 		return ctrl.Result{}, fmt.Errorf("error deleting lb targets: %w", err)
 	}
-	log.V(1).Info("Deleted lb targets")
 
 	log.V(1).Info("Deleting firewall rules")
 	if err := r.deleteFirewallRules(ctx, log, nic); err != nil {
@@ -1577,7 +1569,7 @@ func (r *NetworkInterfaceReconciler) deleteLBTargets(
 	nic *metalnetv1alpha1.NetworkInterface,
 	vni uint32,
 ) error {
-	log.V(1).Info("Listing lb targets")
+	log.V(1).Info("Listing load-balancer prefixes")
 	prefixes, err := r.DPDK.ListLoadBalancerPrefixes(ctx, string(nic.UID))
 	if err != nil {
 		if !dpdkerrors.IsStatusErrorCode(err, dpdkerrors.NO_VM) {
@@ -1602,26 +1594,24 @@ func (r *NetworkInterfaceReconciler) deleteLBTargets(
 	var errs []error
 	for _, prefixItem := range prefixes.Items {
 		prefix := prefixItem.Spec.Prefix
-		log := log.WithValues("LB Target", prefix)
+		log := log.WithValues("prefix", prefix)
 		if err := func() error {
 			// Same teardown order as the per-target path in reconcileLBTargets.
-			log.V(1).Info("Deleting local dpdk lb target if exists")
+			log.V(1).Info("Deleting local load-balancer backend from dpservice", "vni", vni, "target", *prefixItem.Spec.UnderlayRoute)
 			if err := r.deleteLocalLBTargetFromList(ctx, lbs.Items, vni, prefix.Addr(), *prefixItem.Spec.UnderlayRoute); err != nil {
 				return err
 			}
-			log.V(1).Info("Deleted local dpdk lb target if existed")
 
-			log.V(1).Info("Withdrawing metalbond lb target route if exists")
+			log.V(1).Info("Withdrawing load-balancer target announcement", "vni", vni, "target", *prefixItem.Spec.UnderlayRoute)
 			if err := r.withdrawLBTargetRouteIfExists(ctx, vni, prefix, *prefixItem.Spec.UnderlayRoute); err != nil {
 				return err
 			}
-			log.V(1).Info("Withdrew metalbond lb target route if existed")
 
-			log.V(1).Info("Deleting dpdk lb prefix if exists")
+			log.V(1).Info("Deleting dpservice load-balancer prefix")
 			if err := r.deleteDPDKLBPrefixIfExists(ctx, nic.UID, prefix); err != nil {
 				return err
 			}
-			log.V(1).Info("Deleted dpdk lb prefix if existed")
+
 			return nil
 		}(); err != nil {
 			errs = append(errs, fmt.Errorf("[lb target %s] %w", prefix, err))
