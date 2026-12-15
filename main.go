@@ -439,6 +439,7 @@ func main() {
 		DPDK:                        dpdkclient.NewClient(dpdkProtoClient),
 		RouteUtil:                   metalbondRouteUtil,
 		MetalnetCache:               metalnetCache,
+		PreferredNetwork:            preferredNetwork,
 		NetFnsManager:               netFnsManager,
 		PfToVfOffset:                pfToVfOffset,
 		SysFS:                       sysFS,
