@@ -470,7 +470,11 @@ func (r *NetworkInterfaceReconciler) deleteLocalLBTargetIfExists(ctx context.Con
 	if err != nil {
 		return fmt.Errorf("error resolving local loadbalancer for vni %d vip %s: %w", vni, vip, err)
 	}
-	for _, lb := range lbs.Items {
+	return r.deleteLocalLBTargetFromList(ctx, lbs.Items, vni, vip, underlay)
+}
+
+func (r *NetworkInterfaceReconciler) deleteLocalLBTargetFromList(ctx context.Context, lbs []dpdk.LoadBalancer, vni uint32, vip, underlay netip.Addr) error {
+	for _, lb := range lbs {
 		if lb.Spec.VNI != vni {
 			continue
 		}
@@ -1569,6 +1573,17 @@ func (r *NetworkInterfaceReconciler) deleteLBTargets(
 		return nil
 	}
 
+	if len(prefixes.Items) == 0 {
+		return nil
+	}
+
+	// Share one installed-LB snapshot across this NIC's retained prefixes.
+	// Resolve it before cleanup so a lookup failure leaves every prefix retryable.
+	lbs, err := r.DPDK.ListLoadBalancers(ctx)
+	if err != nil {
+		return fmt.Errorf("error listing loadbalancers for interface %s vni %d: %w", nic.UID, vni, err)
+	}
+
 	var errs []error
 	for _, prefixItem := range prefixes.Items {
 		prefix := prefixItem.Spec.Prefix
@@ -1576,7 +1591,7 @@ func (r *NetworkInterfaceReconciler) deleteLBTargets(
 		if err := func() error {
 			// Same teardown order as the per-target path in reconcileLBTargets.
 			log.V(1).Info("Deleting local dpdk lb target if exists")
-			if err := r.deleteLocalLBTargetIfExists(ctx, vni, prefix.Addr(), *prefixItem.Spec.UnderlayRoute); err != nil {
+			if err := r.deleteLocalLBTargetFromList(ctx, lbs.Items, vni, prefix.Addr(), *prefixItem.Spec.UnderlayRoute); err != nil {
 				return err
 			}
 			log.V(1).Info("Deleted local dpdk lb target if existed")
