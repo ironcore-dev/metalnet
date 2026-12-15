@@ -368,6 +368,7 @@ func (r *LoadBalancerReconciler) SetupWithManager(mgr ctrl.Manager, metalnetCach
 		Watches(
 			&metalnetv1alpha1.Network{},
 			r.enqueueLoadBalancersReferencingNetwork(ctx, log),
+			builder.WithPredicates(ignoreEncryptionStatusWrites()),
 		).
 		Complete(r)
 }
