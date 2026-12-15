@@ -1071,11 +1071,11 @@ func (r *NetworkInterfaceReconciler) reconcilePrefixes(ctx context.Context, log 
 
 func getUnderlayRouteFromPrefixesList(list []dpdk.Prefix, searchPrefix netip.Prefix) (netip.Addr, error) {
 	for _, dpdkPrefix := range list {
-		if dpdkPrefix.Spec.Prefix.Addr() == searchPrefix.Addr() {
+		if dpdkPrefix.Spec.Prefix == searchPrefix {
 			return *dpdkPrefix.Spec.UnderlayRoute, nil
 		}
 	}
-	return netip.Addr{}, fmt.Errorf("no underlayroute for lb prefix %v", searchPrefix.Addr())
+	return netip.Addr{}, fmt.Errorf("no underlay route for prefix %s", searchPrefix)
 }
 
 func (r *NetworkInterfaceReconciler) reconcileLBTargets(ctx context.Context, log logr.Logger, vni uint32, nic *metalnetv1alpha1.NetworkInterface) error {

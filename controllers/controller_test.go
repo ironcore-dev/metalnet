@@ -3626,3 +3626,35 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		Expect(err).NotTo(HaveOccurred(), "another LB with the same VIP must be preserved")
 	})
 })
+
+// The shared alias/LB-prefix lookup must distinguish identical addresses with
+// different lengths, regardless of list order. These are synthetic prefix lists.
+var _ = Describe("Prefix underlay lookup", Label("prefix"), func() {
+	DescribeTable("matches the complete prefix", func(broad, host, missing string) {
+		broadPrefix := netip.MustParsePrefix(broad)
+		hostPrefix := netip.MustParsePrefix(host)
+		missingPrefix := netip.MustParsePrefix(missing)
+		broadUnderlay := netip.MustParseAddr("2001:db8:1::1")
+		hostUnderlay := netip.MustParseAddr("2001:db8:1::2")
+		broadEntry := dpdkapi.Prefix{Spec: dpdkapi.PrefixSpec{Prefix: broadPrefix, UnderlayRoute: &broadUnderlay}}
+		hostEntry := dpdkapi.Prefix{Spec: dpdkapi.PrefixSpec{Prefix: hostPrefix, UnderlayRoute: &hostUnderlay}}
+
+		for _, list := range [][]dpdkapi.Prefix{{broadEntry, hostEntry}, {hostEntry, broadEntry}} {
+			for _, entry := range list {
+				underlay, err := getUnderlayRouteFromPrefixesList(list, entry.Spec.Prefix)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(underlay).To(Equal(*entry.Spec.UnderlayRoute),
+					"lookup of %s with %s listed first", entry.Spec.Prefix, list[0].Spec.Prefix)
+			}
+			underlay, err := getUnderlayRouteFromPrefixesList(list, missingPrefix)
+			Expect(err).To(MatchError(ContainSubstring(missingPrefix.String())))
+			Expect(underlay).To(Equal(netip.Addr{}))
+		}
+
+		underlay, err := getUnderlayRouteFromPrefixesList(nil, hostPrefix)
+		Expect(err).To(MatchError(ContainSubstring(hostPrefix.String())))
+		Expect(underlay).To(Equal(netip.Addr{}))
+	},
+		Entry("IPv4", "10.0.0.0/24", "10.0.0.0/32", "10.0.0.0/25"),
+	)
+})
