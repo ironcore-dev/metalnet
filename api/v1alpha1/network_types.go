@@ -64,6 +64,9 @@ const (
 	// EncryptionStateReady signals that what was asked for is installed in dpservice. On a Network, that
 	// is egress and ingress for at least one peer on that node. On a NetworkInterface, the encrypt flag.
 	EncryptionStateReady EncryptionState = "Ready"
+	// EncryptionStateUnsupported signals that encryption is asked for on a node whose metalnet has no
+	// Key exchange, and that nothing is done about it there.
+	EncryptionStateUnsupported EncryptionState = "Unsupported"
 )
 
 // NetworkEncryptionStatus is the state of a Network's encryption on one node.

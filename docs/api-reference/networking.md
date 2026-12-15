@@ -32,6 +32,10 @@ Resource Types:
 <td><p>EncryptionStateReady signals that what was asked for is installed in dpservice. On a Network, that
 is egress and ingress for at least one peer on that node. On a NetworkInterface, the encrypt flag.</p>
 </td>
+</tr><tr><td><p>&#34;Unsupported&#34;</p></td>
+<td><p>EncryptionStateUnsupported signals that encryption is asked for on a node whose metalnet has no
+Key exchange, and that nothing is done about it there.</p>
+</td>
 </tr></tbody>
 </table>
 <h3 id="networking.metalnet.ironcore.dev/v1alpha1.FirewallRule">FirewallRule

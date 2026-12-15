@@ -24,6 +24,7 @@ import (
 	mb "github.com/ironcore-dev/metalbond"
 	mbproto "github.com/ironcore-dev/metalbond/pb"
 	metalnetv1alpha1 "github.com/ironcore-dev/metalnet/api/v1alpha1"
+	"github.com/ironcore-dev/metalnet/keyexchange"
 	"github.com/ironcore-dev/metalnet/metalbond"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -2978,6 +2979,12 @@ func networkReconcileWithRouteUtil(ctx context.Context, network metalnetv1alpha1
 func ifaceReconcile(ctx context.Context, networkInterface metalnetv1alpha1.NetworkInterface) error {
 	// error location will always be in the spec that called the helper, and not the helper itself
 	GinkgoHelper()
+	return ifaceReconcileWith(ctx, networkInterface, nil)
+}
+
+// ifaceReconcileWith reconciles with a Key exchange, or with none if it is nil.
+func ifaceReconcileWith(ctx context.Context, networkInterface metalnetv1alpha1.NetworkInterface, keyExchange keyexchange.Client) error {
+	GinkgoHelper()
 
 	// Create and initialize Network Interface reconciler
 	reconciler := &NetworkInterfaceReconciler{
@@ -2989,6 +2996,7 @@ func ifaceReconcile(ctx context.Context, networkInterface metalnetv1alpha1.Netwo
 		NetFnsManager:     netFnsManager,
 		PublicVNI:         int(defaultRouterAddr.PublicVNI),
 		EnableIPv6Support: enableIPv6Support,
+		KeyExchange:       keyExchange,
 	}
 
 	// Loop the reconciler until Requeue is false or error occurs
