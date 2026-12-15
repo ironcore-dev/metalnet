@@ -120,12 +120,11 @@ func (r *NetworkEncryptionReconciler) wanted(ctx context.Context, network *metal
 // subscribe adds the finalizer before it subscribes, and writes the entry from the Key exchange's status
 // whether or not subscribing succeeded.
 func (r *NetworkEncryptionReconciler) subscribe(ctx context.Context, log logr.Logger, network *metalnetv1alpha1.Network, vni uint32) error {
-	if !controllerutil.ContainsFinalizer(network, r.finalizer()) {
-		base := network.DeepCopy()
-		controllerutil.AddFinalizer(network, r.finalizer())
-		if err := r.Patch(ctx, network, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-			return fmt.Errorf("error adding the encryption finalizer: %w", err)
-		}
+	added, err := patchEnsureFinalizer(ctx, r.Client, network, r.finalizer())
+	if err != nil {
+		return fmt.Errorf("error adding the encryption finalizer: %w", err)
+	}
+	if added {
 		log.V(1).Info("Added the encryption finalizer")
 	}
 
@@ -163,9 +162,7 @@ func (r *NetworkEncryptionReconciler) unsubscribe(ctx context.Context, log logr.
 	if err := r.writeEntry(ctx, network, nil); err != nil {
 		return err
 	}
-	base := network.DeepCopy()
-	controllerutil.RemoveFinalizer(network, r.finalizer())
-	if err := r.Patch(ctx, network, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := patchRemoveFinalizer(ctx, r.Client, network, r.finalizer()); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	log.V(1).Info("Removed the encryption finalizer")
@@ -186,9 +183,7 @@ func (r *NetworkEncryptionReconciler) reconcileUnsupported(ctx context.Context, 
 		return err
 	}
 	if controllerutil.ContainsFinalizer(network, r.finalizer()) {
-		base := network.DeepCopy()
-		controllerutil.RemoveFinalizer(network, r.finalizer())
-		if err := r.Patch(ctx, network, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		if err := patchRemoveFinalizer(ctx, r.Client, network, r.finalizer()); err != nil {
 			return client.IgnoreNotFound(err)
 		}
 		log.V(1).Info("Removed the encryption finalizer of a metalnet that had a Key exchange")
