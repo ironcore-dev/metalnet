@@ -3618,7 +3618,7 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 	// Clean two prefixes with valid, empty and wrong-UID caches, preserving other
 	// LBs. NIC deletion must share one LB listing; lookup errors remain retryable,
 	// and a filter excluding retained targets must never prevent their deletion.
-	DescribeTable("cleans up local LB targets", func(deleteNIC bool, cacheState string, failLookup, excludeTargets bool) {
+	DescribeTable("cleans up local LB targets", func(deleteNIC bool, cacheState string, failLookup, excludeTargets, changedNetworkRef bool) {
 		GinkgoHelper()
 		if excludeTargets {
 			var err error
@@ -3715,11 +3715,42 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		} else {
 			base := nic.DeepCopy()
 			nic.Spec.LoadBalancerTargets = nil
+			if changedNetworkRef {
+				By("changing the desired Network to VNI 952 while dpservice retains 951")
+				nic.Spec.NetworkRef = corev1.LocalObjectReference{Name: anotherNetwork.Name}
+			}
 			Expect(k8sClient.Patch(ctx, nic, client.MergeFrom(base))).To(Succeed())
 		}
 		tracker := &lbListTrackingClient{Client: dpdkClient}
 		nicReconciler.DPDK = tracker
 		DeferCleanup(func() { nicReconciler.DPDK = dpdkClient })
+		if changedNetworkRef {
+			By("rejecting the unsupported migration and retaining installed state")
+			Expect(reconcileObject(ctx, nicReconciler, nic)).To(MatchError(And(
+				ContainSubstring("VNI change from 951 to 952 is not supported"),
+				ContainSubstring("delete and recreate"),
+			)))
+			assertTargets(lb, underlay)
+			assertTargets(secondLB, underlays[secondPrefix])
+			assertTargets(differentVIP, underlay)
+			assertTargets(differentVNI, underlay)
+			assertAnnouncements(true)
+			retained, err := dpdkClient.ListLoadBalancerPrefixes(ctx, string(nic.UID))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(retained.Items).To(HaveLen(2))
+			installedNIC, err := dpdkClient.GetInterface(ctx, string(nic.UID))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(installedNIC.Spec.VNI).To(Equal(uint32(localVNI)))
+			Expect(localRoutes.IsRouteAnnounced(ctx, otherVNI, metalbond.Destination{
+				Prefix: NetIPAddrPrefix(nic.Spec.IPs[0].Addr),
+			}, metalbond.NextHop{
+				TargetAddress: *installedNIC.Spec.UnderlayRoute, TargetHopType: mbproto.NextHopType_STANDARD,
+			})).To(BeFalse(), "no routes may be added in the new VNI before rejecting migration")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nic), nic)).To(Succeed())
+			Expect(nic.Status.State).To(Equal(metalnetv1alpha1.NetworkInterfaceStateError))
+			Expect(nic.Finalizers).To(ContainElement(networkInterfaceFinalizer))
+			return
+		}
 		if failLookup {
 			By("failing the shared lookup before any LB cleanup")
 			tracker.listErr = errors.New("injected LB lookup failure")
@@ -3760,8 +3791,11 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 			prefixes, err := dpdkClient.ListLoadBalancerPrefixes(ctx, string(nic.UID))
 			Expect(err).NotTo(HaveOccurred())
 			Expect(prefixes.Items).To(BeEmpty())
-			_, err = dpdkClient.GetInterface(ctx, string(nic.UID))
+			installedNIC, err := dpdkClient.GetInterface(ctx, string(nic.UID))
 			Expect(err).NotTo(HaveOccurred(), "dropping a target must preserve the NIC")
+			if changedNetworkRef {
+				Expect(installedNIC.Spec.VNI).To(Equal(uint32(localVNI)))
+			}
 		}
 
 		By("skipping LB lookup when the NIC has no prefixes or is already gone")
@@ -3770,15 +3804,16 @@ var _ = Describe("LoadBalancer retained identity", Label("lb", "lbtarget", "reta
 		Expect(nicReconciler.deleteLBTargets(ctx, ctrl.Log, nic, localVNI)).To(Succeed())
 		Expect(tracker.listCalls).To(BeZero())
 	},
-		Entry("target removed with a valid cache", false, "valid", false, false),
-		Entry("target removed with an empty cache", false, "empty", false, false),
-		Entry("target removed with a wrong-UID cache", false, "wrong-UID", false, false),
-		Entry("NIC deleted with a valid cache", true, "valid", false, false),
-		Entry("NIC deleted with an empty cache", true, "empty", false, false),
-		Entry("NIC deleted with a wrong-UID cache", true, "wrong-UID", false, false),
-		Entry("NIC deletion retries after an LB lookup failure", true, "empty", true, false),
-		Entry("target removed despite an excluding filter", false, "valid", false, true),
-		Entry("NIC deleted despite an excluding filter", true, "valid", false, true),
+		Entry("target removed with a valid cache", false, "valid", false, false, false),
+		Entry("target removed with an empty cache", false, "empty", false, false, false),
+		Entry("target removed with a wrong-UID cache", false, "wrong-UID", false, false, false),
+		Entry("NIC deleted with a valid cache", true, "valid", false, false, false),
+		Entry("NIC deleted with an empty cache", true, "empty", false, false, false),
+		Entry("NIC deleted with a wrong-UID cache", true, "wrong-UID", false, false, false),
+		Entry("NIC deletion retries after an LB lookup failure", true, "empty", true, false, false),
+		Entry("target removed despite an excluding filter", false, "valid", false, true, false),
+		Entry("NIC deleted despite an excluding filter", true, "valid", false, true, false),
+		Entry("retained target removed after NetworkRef changes", false, "valid", false, false, true),
 	)
 
 	// With desired VIP B but installed VIP A, deletion must withdraw A's hop,

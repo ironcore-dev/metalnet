@@ -1392,6 +1392,10 @@ func (r *NetworkInterfaceReconciler) applyInterface(ctx context.Context, log log
 	}
 
 	log.V(1).Info("DPDK interface exists")
+	if iface.Spec.VNI != vni {
+		return nil, netip.Addr{}, false, fmt.Errorf("network interface %s VNI change from %d to %d is not supported; delete and recreate the interface",
+			nic.UID, iface.Spec.VNI, vni)
+	}
 
 	log.V(1).Info("Getting pci device for uid")
 	addr, err := r.NetFnsManager.Get(nic.UID)
