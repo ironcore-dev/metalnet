@@ -5,6 +5,7 @@ package controllers
 
 import (
 	metalnetv1alpha1 "github.com/ironcore-dev/metalnet/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -25,6 +26,33 @@ func filterByNodePredicate(nodeName string) predicate.Predicate {
 			return isResourceAssignedToNode(e.Object, nodeName)
 		},
 	}
+}
+
+// ignoreEncryptionStatusWrites drops the update of a Network that changed nothing but its
+// status.encryption. Every node writes its own entry there, and only the NetworkEncryptionReconciler
+// reads it.
+func ignoreEncryptionStatusWrites() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNetwork, ok := e.ObjectOld.(*metalnetv1alpha1.Network)
+			if !ok {
+				return true
+			}
+			newNetwork, ok := e.ObjectNew.(*metalnetv1alpha1.Network)
+			if !ok {
+				return true
+			}
+			return !equality.Semantic.DeepEqual(withoutEncryptionStatus(oldNetwork), withoutEncryptionStatus(newNetwork))
+		},
+	}
+}
+
+func withoutEncryptionStatus(network *metalnetv1alpha1.Network) *metalnetv1alpha1.Network {
+	network = network.DeepCopy()
+	network.Status.Encryption = nil
+	network.ResourceVersion = ""
+	network.ManagedFields = nil
+	return network
 }
 
 func isResourceAssignedToNode(obj client.Object, nodeName string) bool {

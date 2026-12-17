@@ -105,8 +105,6 @@ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/ironcore-dev/controller-utils v0.15.1 h1:m7ucpzQgMYBF8adnPTesmJ5Ca2lsXVJVKGJVhA1TVx8=
 github.com/ironcore-dev/controller-utils v0.15.1/go.mod h1:E/3nSv9TxRtSGpejWMwLTxbb9fknTcPhcA8moHXa0sY=
-github.com/ironcore-dev/dpservice/go/dpservice-go v0.4.2 h1:4T3C0LHfK1UsYQa24ws59Jw19AALyd+kPdqsk5zxPwo=
-github.com/ironcore-dev/dpservice/go/dpservice-go v0.4.2/go.mod h1:aJW/5fFvMolwQd976bPwrFThsF9E4K7qlJeHgaDfpl0=
 github.com/ironcore-dev/ironcore v0.9.0 h1:hwdvI0pN3y/PGGd/BUxBY4vYW6gfxatBKgsojDBk/j4=
 github.com/ironcore-dev/ironcore v0.9.0/go.mod h1:T4a/vnTvdtK7mpfGi1IzLnUFT6BgxyD2jcTGz0ipuuY=
 github.com/ironcore-dev/metalbond v0.6.2 h1:t50QkyVGhdR9YtD/G9UrTfVHmrUUs2uI9jY86YOi6O8=

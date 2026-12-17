@@ -27,6 +27,12 @@ type NetworkSpec struct {
 	// +listType=map
 	// +listMapKey=id
 	PeeredPrefixes []PeeredPrefix `json:"peeredPrefixes,omitempty" patchStrategy:"merge" patchMergeKey:"peeredPrefixes"`
+
+	// Encrypt asks for Security Associations: while it is true and a NetworkInterface of a node is in the
+	// Network, that node subscribes the Network's ID at its Key exchange, which installs them in dpservice.
+	// Whether an interface uses them is up to NetworkInterfaceSpec.Encrypt, which is independent of this.
+	// +optional
+	Encrypt bool `json:"encrypt,omitempty"`
 }
 
 // PeeredPrefix contains information of the peered networks and their allowed CIDRs.
@@ -40,6 +46,38 @@ type PeeredPrefix struct {
 type NetworkStatus struct {
 	// Peerings contains the states of the network peerings for the network.
 	Peerings []NetworkPeeringStatus `json:"peerings,omitempty"`
+
+	// Encryption has one entry per node that is subscribed because of Spec.Encrypt, or that cannot be,
+	// for want of a Key exchange. Each node writes only its own entry.
+	// +optional
+	// +listType=map
+	// +listMapKey=nodeName
+	Encryption []NetworkEncryptionStatus `json:"encryption,omitempty"`
+}
+
+// EncryptionState is the state of encryption on a node or an interface.
+type EncryptionState string
+
+const (
+	// EncryptionStatePending signals that nothing is installed yet.
+	EncryptionStatePending EncryptionState = "Pending"
+	// EncryptionStateReady signals that what was asked for is installed in dpservice. On a Network, that
+	// is egress and ingress for at least one peer on that node. On a NetworkInterface, the encrypt flag.
+	EncryptionStateReady EncryptionState = "Ready"
+	// EncryptionStateUnsupported signals that encryption is asked for on a node whose metalnet has no
+	// Key exchange, and that nothing is done about it there.
+	EncryptionStateUnsupported EncryptionState = "Unsupported"
+)
+
+// NetworkEncryptionStatus is the state of a Network's encryption on one node.
+type NetworkEncryptionStatus struct {
+	// NodeName is the node this entry is about.
+	NodeName string `json:"nodeName"`
+	// State does not change on a failed install while another peer works, so read Message as well.
+	State EncryptionState `json:"state"`
+	// Message is set while an install fails, and when nothing can be installed at all.
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // NetworkPeeringState is the state a NetworkPeering

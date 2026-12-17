@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"github.com/ironcore-dev/metalnet/keyexchange"
 	"github.com/ironcore-dev/metalnet/metalbond"
 	"github.com/ironcore-dev/metalnet/netfns"
 	"github.com/ironcore-dev/metalnet/sysfs"
@@ -109,6 +110,7 @@ func main() {
 	var metalbondRxChanEventCapacity int
 	var metalbondRxChanDataUpdateCapacity int
 	var routeDriftDetection bool
+	var hostIP string
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -147,6 +149,8 @@ func main() {
 			"manages the message queue for data updates and subscriptions.")
 	flag.BoolVar(&routeDriftDetection, "route-drift-detection", false,
 		"detect divergence between dpservice installed route state (LB targets, neighbor NATs) and metalbond's route table. Read-only detection; no auto-cleanup.")
+	flag.StringVar(&hostIP, "host-ip", "", "The host IP address. Its /64 is the host prefix a Key exchange starts with, "+
+		"which makes it required with one.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -264,6 +268,30 @@ func main() {
 		}
 	}
 
+	// newKeyExchange makes the Key exchange once dpservice is initialized, knowing whether it is new. A build
+	// with a Key exchange sets it here, and adds it to the manager if it runs in the background. Without one,
+	// metalnet makes no calls for encryption, and says Unsupported where encryption is asked of it.
+	var newKeyExchange func(dpdkClient dpdkclient.Client, dataplaneIsNew bool) (keyexchange.Client, error)
+
+	encryptionReconciler := &controllers.NetworkEncryptionReconciler{
+		Client:   mgr.GetClient(),
+		NodeName: nodeName,
+	}
+	var hostPrefix netip.Prefix
+	if newKeyExchange != nil {
+		hostAddr, err := netip.ParseAddr(hostIP)
+		if err != nil {
+			setupLog.Error(err, "a Key exchange needs --host-ip", "HostIP", hostIP)
+			os.Exit(1)
+		}
+		hostPrefix = netip.PrefixFrom(hostAddr, 64).Masked()
+		// before anything can fail on a dpservice that is down: its keys are gone or as good as gone
+		if err := encryptionReconciler.ResetStatus(context.Background(), mgr.GetAPIReader()); err != nil {
+			setupLog.Error(err, "unable to reset the encryption status")
+			os.Exit(1)
+		}
+	}
+
 	claimStore, err := netfns.NewFileClaimStore(filepath.Join(metalnetDir, "netfns", "claims"), tapDeviceMod)
 	if err != nil {
 		setupLog.Error(err, "unable to create claim store")
@@ -338,8 +366,11 @@ func main() {
 	mbInstance := mb.NewMetalBond(config, metalnetMBClient)
 	metalbondRouteUtil := metalbond.NewMBRouteUtil(mbInstance)
 
+	// If this metalnet is the one that initializes dpservice, that dpservice is new.
+	dataplaneIsNew := false
 	dpdkUUID, err := dpdkProtoClient.CheckInitialized(context.Background(), &dpdkproto.CheckInitializedRequest{})
 	if err != nil {
+		dataplaneIsNew = true
 		_, err = dpdkProtoClient.Initialize(context.Background(), &dpdkproto.InitializeRequest{})
 		if err != nil {
 			setupLog.Error(err, "dp-service can not be initialized")
@@ -349,6 +380,18 @@ func main() {
 		dpdkUUID, err = dpdkProtoClient.CheckInitialized(context.Background(), &dpdkproto.CheckInitializedRequest{})
 		if err != nil {
 			setupLog.Error(err, "dp-service down")
+			os.Exit(1)
+		}
+	}
+
+	if newKeyExchange != nil {
+		encryptionReconciler.KeyExchange, err = newKeyExchange(dpdkClient, dataplaneIsNew)
+		if err != nil {
+			setupLog.Error(err, "unable to create the Key exchange")
+			os.Exit(1)
+		}
+		if err := encryptionReconciler.KeyExchange.Init(context.Background(), nodeName, hostPrefix.String()); err != nil {
+			setupLog.Error(err, "unable to initialize the Key exchange")
 			os.Exit(1)
 		}
 	}
@@ -448,8 +491,13 @@ func main() {
 		BluefieldHostDefaultBusAddr: bluefieldHostDefaultBusAddr,
 		MultiportEswitchMode:        multiportEswitchMode,
 		TapDeviceMode:               tapDeviceMod,
+		KeyExchange:                 encryptionReconciler.KeyExchange,
 	}).SetupWithManager(mgr, mgr.GetCache()); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "NetworkInterface")
+		os.Exit(1)
+	}
+	if err = encryptionReconciler.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "NetworkEncryption")
 		os.Exit(1)
 	}
 
