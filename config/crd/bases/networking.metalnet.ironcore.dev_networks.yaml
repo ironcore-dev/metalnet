@@ -87,6 +87,9 @@ spec:
             required:
             - id
             type: object
+            x-kubernetes-validations:
+            - message: a network cannot peer with itself
+              rule: '!has(self.peeredIDs) || !(self.id in self.peeredIDs)'
           status:
             properties:
               peerings:

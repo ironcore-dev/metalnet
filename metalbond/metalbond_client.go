@@ -443,13 +443,17 @@ func (c *MetalnetClient) CleanupPeeringPair(vni, peeredVNI uint32) error {
 	c.peeringMtx.Lock()
 	defer c.peeringMtx.Unlock()
 
-	localVni, err := c.dpdk.GetVni(context.TODO(), vni, 0)
-	if err != nil {
-		return fmt.Errorf("error getting local vni %d from dpdk: %w", vni, err)
-	}
-	if localVni.Spec.InUse {
-		if err := c.cleanupPeeredRoutesViaLocked(vni, peeredVNI); err != nil {
-			return err
+	// If the peered VNI is the same as the local one, do not remove any routes from `dpservice`.
+	// This is a safety measure since the API should not allow self-peering.
+	if vni != peeredVNI {
+		localVni, err := c.dpdk.GetVni(context.TODO(), vni, 0)
+		if err != nil {
+			return fmt.Errorf("error getting local vni %d from dpdk: %w", vni, err)
+		}
+		if localVni.Spec.InUse {
+			if err := c.cleanupPeeredRoutesViaLocked(vni, peeredVNI); err != nil {
+				return err
+			}
 		}
 	}
 	return c.metalnetCache.RemoveVniFromPeerVnis(vni, peeredVNI)

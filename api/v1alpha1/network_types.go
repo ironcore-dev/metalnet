@@ -11,6 +11,7 @@ import (
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
 // NetworkSpec defines the desired state of Network
+// +kubebuilder:validation:XValidation:rule="!has(self.peeredIDs) || !(self.id in self.peeredIDs)",message="a network cannot peer with itself"
 type NetworkSpec struct {
 	// +kubebuilder:validation:Maximum=16777215
 	// +kubebuilder:validation:Minimum=1
