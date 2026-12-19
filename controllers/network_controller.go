@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -318,6 +319,7 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	cachedPeeringVNIs, _ := r.MetalnetCache.GetPeerVnis(vni)
 
 	// prepare peered prefixes
+	previousPeeredPrefixes, _ := r.MetalnetCache.GetPeeredPrefixes(vni)
 	peeredPrefixes := map[uint32][]netip.Prefix{}
 	if len(network.Spec.PeeredPrefixes) > 0 {
 		for _, prefixes := range network.Spec.PeeredPrefixes {
@@ -349,6 +351,15 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	// both spec and cache. A failed status patch cannot be the only record
 	// of this pending work, so the reconciler also retains it in memory.
 	retryPeeringVNIs := peeringsToRetry(desiredPeeringVNIs, removedPeeringVNIs, networkPeeringState)
+	peeringPrefixesChanged := sets.New[uint32]()
+	for peeredVNI := range cachedPeeringVNIs.Intersection(desiredPeeringVNIs) {
+		previous, previouslyConfigured := previousPeeredPrefixes[peeredVNI]
+		current, currentlyConfigured := peeredPrefixes[peeredVNI]
+		if previouslyConfigured != currentlyConfigured || !slices.Equal(previous, current) {
+			peeringPrefixesChanged.Insert(peeredVNI)
+			retryPeeringVNIs.Insert(peeredVNI)
+		}
+	}
 	for peeredVNI := range r.MetalnetCache.GetPendingPeeredVNIs(vni) {
 		if desiredPeeringVNIs.Has(peeredVNI) {
 			retryPeeringVNIs.Insert(peeredVNI)
@@ -454,6 +465,13 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
 				errs = append(errs, err)
 				continue
+			}
+			if peeringPrefixesChanged.Has(peeredVNI) {
+				if err := r.MetalnetMBClient.CleanupNotAllowedPeeringRoutes(vni, peeredVNI); err != nil {
+					networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
+					errs = append(errs, fmt.Errorf("failed to remove newly disallowed routes for vni %d via %d: %w", vni, peeredVNI, err))
+					continue
+				}
 			}
 			// Everything from here on must roll back the cache entry on failure so
 			// the next reconcile re-evaluates this peering as newly added. If cleanup
