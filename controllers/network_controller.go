@@ -360,16 +360,50 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			retryPeeringVNIs.Insert(peeredVNI)
 		}
 	}
+	revokedPeeringVNIs := sets.New[uint32]()
 	for peeredVNI := range r.MetalnetCache.GetPendingPeeredVNIs(vni) {
-		if desiredPeeringVNIs.Has(peeredVNI) {
-			retryPeeringVNIs.Insert(peeredVNI)
+		if !desiredPeeringVNIs.Has(peeredVNI) {
+			// A peer with a cache entry is already in the removal set. Insert it even
+			// if an earlier attempt removed that entry before cleanup completed, so
+			// the pending record keeps the removal retryable.
+			removedPeeringVNIs.Insert(peeredVNI)
 			continue
 		}
-		removedPeeringVNIs.Insert(peeredVNI)
+		if networkPeeringState[peeredVNI] == metalnetv1alpha1.NetworkPeeringStatePending {
+			// A peer explicitly withdrew its reciprocal peering. Keep the desired API entry, but
+			// neither reinstall nor replay it until that peer explicitly establishes the peering
+			// again.
+			//
+			// Example: A and B initially import routes from each other. A withdraws its peering
+			// with B, and B is reconciled here. B still lists A in its spec, but B's routes imported
+			// via A must be removed and not replayed.
+			revokedPeeringVNIs.Insert(peeredVNI)
+			// Once the cache entry is gone, spec/cache membership alone makes this look like a
+			// newly added peering. Exclude it from the addition path.
+			addedPeeringVNIs.Delete(peeredVNI)
+			continue
+		}
+		retryPeeringVNIs.Insert(peeredVNI)
+	}
+	for peeredVNI := range revokedPeeringVNIs {
+		// Do not let the retry path re-add and replay a revoked peering either.
+		retryPeeringVNIs.Delete(peeredVNI)
 	}
 
 	var errs []error
 	statusChanged := false
+
+	// Usually the withdrawing peer removes the reciprocal routes itself. If that cleanup was
+	// interrupted, the Pending status and replay marker let the importer finish it without
+	// reactivating the peering.
+	for _, peeredVNI := range revokedPeeringVNIs.UnsortedList() {
+		if !cachedPeeringVNIs.Has(peeredVNI) {
+			continue
+		}
+		if err := r.MetalnetMBClient.CleanupPeeringPair(vni, peeredVNI); err != nil {
+			errs = append(errs, fmt.Errorf("failed to clean revoked peering pair vni %d via %d: %w", vni, peeredVNI, err))
+		}
+	}
 
 	// When the local VNI has no interface on this node, the cache cannot
 	// stay valid: its route table may be gone and anything we imported is
@@ -406,6 +440,8 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	if removedPeeringVNIs.Len() != 0 || addedPeeringVNIs.Len() != 0 || retryPeeringVNIs.Len() != 0 {
 		for _, peeredVNI := range removedPeeringVNIs.UnsortedList() {
 			log.V(1).Info("Cleaning up removed peering", "peeredVNI", peeredVNI)
+			// Keep the removal retryable even after its cache entry is gone.
+			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, true)
 			peeredVniAvail, err := r.DPDK.GetVni(ctx, peeredVNI, 0)
 			if err != nil {
 				errs = append(errs, err)
@@ -423,6 +459,24 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, fmt.Errorf("failed to clean peering pair vni %d via %d: %w", vni, peeredVNI, err))
 				continue
 			}
+
+			// Withdrawing vni -> peeredVNI also revokes an established import in the opposite
+			// direction. Otherwise peeredVNI would retain and replay routes via vni even though vni
+			// no longer peers with it.
+			reciprocalPeers, _ := r.MetalnetCache.GetPeerVnis(peeredVNI)
+			reciprocalPending := r.MetalnetCache.GetPendingPeeredVNIs(peeredVNI).Has(vni)
+			if reciprocalPeers.Has(vni) || reciprocalPending {
+				r.MetalnetCache.SetVniPeeringReplayPending(peeredVNI, vni, true)
+				if err := r.setNetworkPeeringState(ctx, peeredVNI, vni, metalnetv1alpha1.NetworkPeeringStatePending); err != nil {
+					errs = append(errs, fmt.Errorf("failed to mark reciprocal peering %d via %d pending: %w", peeredVNI, vni, err))
+					continue
+				}
+				if err := r.MetalnetMBClient.CleanupPeeringPair(peeredVNI, vni); err != nil {
+					errs = append(errs, fmt.Errorf("failed to clean reciprocal peering pair vni %d via %d: %w", peeredVNI, vni, err))
+					continue
+				}
+			}
+
 			// A remote VNI can be imported by more than one local VNI. Keep
 			// its subscription while any other local peering still needs it.
 			if !peeredVniAvail.Spec.InUse && !r.MetalnetCache.IsVniPeered(peeredVNI) {
@@ -512,6 +566,9 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 			}
 
 			r.MetalnetCache.SetVniPeeringReplayPending(vni, peeredVNI, false)
+			// Successfully establishing vni -> peeredVNI explicitly permits a formerly revoked
+			// reciprocal import to be reconciled again.
+			r.MetalnetCache.SetVniPeeringReplayPending(peeredVNI, vni, false)
 			networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateReady
 		}
 	}
@@ -534,6 +591,38 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("error reconciling peered VNIs: %w", err)
+	}
+	return nil
+}
+
+func (r *NetworkReconciler) setNetworkPeeringState(
+	ctx context.Context,
+	vni, peeredVNI uint32,
+	state metalnetv1alpha1.NetworkPeeringState,
+) error {
+	networkList := &metalnetv1alpha1.NetworkList{}
+	if err := r.List(ctx, networkList); err != nil {
+		return fmt.Errorf("error listing networks for peering status update: %w", err)
+	}
+	for i := range networkList.Items {
+		network := &networkList.Items[i]
+		if uint32(network.Spec.ID) != vni {
+			continue
+		}
+		if err := r.patchStatus(ctx, network, func() {
+			for j := range network.Status.Peerings {
+				if uint32(network.Status.Peerings[j].ID) == peeredVNI {
+					network.Status.Peerings[j].State = state
+					return
+				}
+			}
+			network.Status.Peerings = append(network.Status.Peerings, metalnetv1alpha1.NetworkPeeringStatus{
+				ID:    int32(peeredVNI),
+				State: state,
+			})
+		}); err != nil {
+			return fmt.Errorf("error patching peering status for network %d: %w", vni, err)
+		}
 	}
 	return nil
 }
