@@ -4,8 +4,12 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 
+	dpdkapi "github.com/ironcore-dev/dpservice/go/dpservice-go/api"
+	dpdkclient "github.com/ironcore-dev/dpservice/go/dpservice-go/client"
 	. "github.com/ironcore-dev/ironcore/utils/testing"
 	mb "github.com/ironcore-dev/metalbond"
 	mbproto "github.com/ironcore-dev/metalbond/pb"
@@ -17,7 +21,33 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	. "sigs.k8s.io/controller-runtime/pkg/envtest/komega"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+type failSecondDisallowedRouteDeleteClient struct {
+	dpdkclient.Client
+	localVNI           uint32
+	disallowedPrefixes map[string]struct{}
+	failureEnabled     bool
+	deleteCalls        int
+}
+
+func (c *failSecondDisallowedRouteDeleteClient) DeleteRoute(
+	ctx context.Context,
+	vni uint32,
+	prefix *netip.Prefix,
+	ignoredErrors ...[]uint32,
+) (*dpdkapi.Route, error) {
+	if c.failureEnabled && vni == c.localVNI && prefix != nil {
+		if _, disallowed := c.disallowedPrefixes[prefix.String()]; disallowed {
+			c.deleteCalls++
+			if c.deleteCalls == 2 {
+				return nil, errors.New("injected disallowed-route deletion failure")
+			}
+		}
+	}
+	return c.Client.DeleteRoute(ctx, vni, prefix, ignoredErrors...)
+}
 
 var _ = Describe("Network peering prefix policies", Label("network"), func() {
 	ctx := SetupContext()
@@ -179,6 +209,77 @@ var _ = Describe("Network peering prefix policies", Label("network"), func() {
 		By("replaying the stored route that now matches the /24")
 		expectImport(newlyAllowed, true)
 		Expect(hasImportedRoute(initiallyAllowed)).To(BeTrue())
+		Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeTrue())
+	})
+
+	It("finishes disallowed-route cleanup after a partial failure", func() {
+		const (
+			keptPrefix     = "10.92.0.10/32"
+			revokedPrefixA = "10.92.0.200/32"
+			revokedPrefixB = "10.92.0.201/32"
+		)
+
+		By("importing one allowed and two subsequently disallowed routes")
+		setPolicy("10.92.0.0/24")
+		for _, prefix := range []string{keptPrefix, revokedPrefixA, revokedPrefixB} {
+			announce(prefix)
+			expectImport(prefix, true)
+		}
+
+		faultClient := &failSecondDisallowedRouteDeleteClient{
+			Client:   dpdkClient,
+			localVNI: uint32(localVNI),
+			disallowedPrefixes: map[string]struct{}{
+				revokedPrefixA: {},
+				revokedPrefixB: {},
+			},
+			failureEnabled: true,
+		}
+		logger := log.Log
+		failingMBClient := metalbond.NewMetalnetClient(
+			&logger,
+			faultClient,
+			metalnetCache,
+			&defaultRouterAddr,
+			metalbond.ClientOptions{RouteDriftDetection: true},
+		)
+
+		By("narrowing the policy and interrupting cleanup after one deletion")
+		base := localNet.DeepCopy()
+		localNet.Spec.PeeredPrefixes = []metalnetv1alpha1.PeeredPrefix{{
+			ID: peerVNI,
+			Prefixes: []metalnetv1alpha1.IPPrefix{
+				{Prefix: netip.MustParsePrefix("10.92.0.0/25")},
+			},
+		}}
+		Expect(k8sClient.Patch(ctx, localNet, client.MergeFrom(base))).To(Succeed())
+		Expect(networkReconcileWithClients(ctx, *localNet, metalbondRouteUtil, failingMBClient)).To(
+			MatchError(ContainSubstring("injected disallowed-route deletion failure")),
+		)
+		Expect(faultClient.deleteCalls).To(Equal(2))
+
+		remainingRevokedRoutes := make([]string, 0, 2)
+		for _, prefix := range []string{revokedPrefixA, revokedPrefixB} {
+			if hasImportedRoute(prefix) {
+				remainingRevokedRoutes = append(remainingRevokedRoutes, prefix)
+			}
+		}
+		Expect(remainingRevokedRoutes).To(HaveLen(1), "cleanup must have partially succeeded")
+		Expect(hasImportedRoute(keptPrefix)).To(BeTrue())
+		Eventually(Object(localNet)).Should(HaveField("Status.Peerings", ConsistOf(
+			metalnetv1alpha1.NetworkPeeringStatus{ID: peerVNI, State: metalnetv1alpha1.NetworkPeeringStateError},
+		)))
+		Expect(metalnetCache.GetPendingPeeredVNIs(uint32(localVNI)).UnsortedList()).To(ContainElement(uint32(peerVNI)))
+
+		By("retrying the unchanged policy and completing the interrupted cleanup")
+		faultClient.failureEnabled = false
+		Expect(networkReconcileWithClients(ctx, *localNet, metalbondRouteUtil, failingMBClient)).To(Succeed())
+		expectImport(revokedPrefixA, false)
+		expectImport(revokedPrefixB, false)
+		Expect(hasImportedRoute(keptPrefix)).To(BeTrue())
+		Eventually(Object(localNet)).Should(HaveField("Status.Peerings", ConsistOf(
+			metalnetv1alpha1.NetworkPeeringStatus{ID: peerVNI, State: metalnetv1alpha1.NetworkPeeringStateReady},
+		)))
 		Expect(metalbondRouteUtil.IsSubscribed(ctx, mb.VNI(peerVNI))).To(BeTrue())
 	})
 })

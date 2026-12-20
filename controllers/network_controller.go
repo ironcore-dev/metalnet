@@ -351,12 +351,10 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 	// both spec and cache. A failed status patch cannot be the only record
 	// of this pending work, so the reconciler also retains it in memory.
 	retryPeeringVNIs := peeringsToRetry(desiredPeeringVNIs, removedPeeringVNIs, networkPeeringState)
-	peeringPrefixesChanged := sets.New[uint32]()
 	for peeredVNI := range cachedPeeringVNIs.Intersection(desiredPeeringVNIs) {
 		previous, previouslyConfigured := previousPeeredPrefixes[peeredVNI]
 		current, currentlyConfigured := peeredPrefixes[peeredVNI]
 		if previouslyConfigured != currentlyConfigured || !slices.Equal(previous, current) {
-			peeringPrefixesChanged.Insert(peeredVNI)
 			retryPeeringVNIs.Insert(peeredVNI)
 		}
 	}
@@ -466,12 +464,13 @@ func (r *NetworkReconciler) reconcilePeeredVNIs(ctx context.Context, log logr.Lo
 				errs = append(errs, err)
 				continue
 			}
-			if peeringPrefixesChanged.Has(peeredVNI) {
-				if err := r.MetalnetMBClient.CleanupNotAllowedPeeringRoutes(vni, peeredVNI); err != nil {
-					networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
-					errs = append(errs, fmt.Errorf("failed to remove newly disallowed routes for vni %d via %d: %w", vni, peeredVNI, err))
-					continue
-				}
+			// Cleanup must also run on retries: after the new policy is cached, the
+			// comparison above cannot detect that an earlier cleanup only partially
+			// succeeded. The cleanup is idempotent and preserves allowed imports.
+			if err := r.MetalnetMBClient.CleanupNotAllowedPeeringRoutes(vni, peeredVNI); err != nil {
+				networkPeeringState[peeredVNI] = metalnetv1alpha1.NetworkPeeringStateError
+				errs = append(errs, fmt.Errorf("failed to remove newly disallowed routes for vni %d via %d: %w", vni, peeredVNI, err))
+				continue
 			}
 			// Everything from here on must roll back the cache entry on failure so
 			// the next reconcile re-evaluates this peering as newly added. If cleanup
