@@ -1272,6 +1272,9 @@ var _ = Describe("Network Interface and LoadBalancer Controller", func() {
 					{
 						Addr: netip.MustParseAddr("10.0.0.2"),
 					},
+					{
+						Addr: netip.MustParseAddr("fd00::1"),
+					},
 				}
 				// Apply patch
 				Expect(k8sClient.Patch(ctx, patchIface, client.MergeFrom(networkInterface))).To(Succeed())
