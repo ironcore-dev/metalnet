@@ -430,7 +430,7 @@ func (r *NetworkInterfaceReconciler) createDPDKFwRule(ctx context.Context, nic *
 		destPrefix.Prefix = specFirewallRule.DestinationPrefix.Prefix
 	}
 
-	fwrule, err := r.DPDK.CreateFirewallRule(ctx, &dpdk.FirewallRule{
+	_, err := r.DPDK.CreateFirewallRule(ctx, &dpdk.FirewallRule{
 		TypeMeta: dpdk.TypeMeta{Kind: dpdk.FirewallRuleKind},
 		FirewallRuleMeta: dpdk.FirewallRuleMeta{
 			InterfaceID: string(nic.UID),
@@ -446,7 +446,7 @@ func (r *NetworkInterfaceReconciler) createDPDKFwRule(ctx context.Context, nic *
 				Filter: protocolFilter.Filter},
 		},
 	})
-	if err != nil && fwrule.Status.Code == 0 {
+	if err != nil {
 		return fmt.Errorf("error adding firewall rule: %w", err)
 	}
 	return nil
