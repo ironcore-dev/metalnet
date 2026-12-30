@@ -233,7 +233,40 @@ func (c *MetalnetClient) removeLocalRoute(destVni mb.VNI, vni mb.VNI, dest mb.De
 	return nil
 }
 
-func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, hop mb.NextHop, add bool) error {
+// isPrefixAllowedByPeeringPolicy reports whether any prefix in allowed contains
+// the entire advertised prefix. An empty allowlist rejects every prefix.
+func isPrefixAllowedByPeeringPolicy(prefix netip.Prefix, allowed []netip.Prefix) bool {
+	advertised := prefix.Masked()
+	for _, candidate := range allowed {
+		if candidate.Contains(advertised.Addr()) && candidate.Bits() <= advertised.Bits() {
+			return true
+		}
+	}
+	return false
+}
+
+// isPeeringRouteAllowed reports whether prefix, announced by peeredVNI, may be
+// imported into localVNI according to localVNI's prefix policy. Peering
+// membership is established by the caller; a missing policy entry allows all
+// prefixes.
+func (c *MetalnetClient) isPeeringRouteAllowed(localVNI, peeredVNI uint32, prefix netip.Prefix) bool {
+	peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
+	if !ok {
+		return true
+	}
+	allowed, configured := peeredPrefixes[peeredVNI]
+	return !configured || isPrefixAllowedByPeeringPolicy(prefix, allowed)
+}
+
+// HandlePeeringRoutes applies an announcement (add=true) or withdrawal
+// (add=false) received in source VNI sourceVNI to every local VNI peered with it.
+//
+// dest is the advertised prefix, and hop is its advertised next hop. Imported
+// routes are installed in each available local VNI with sourceVNI as the next-hop
+// VNI. Additions are filtered by each local VNI's prefix policy; withdrawals
+// remove only an identical prefix previously imported from that same source VNI.
+// Non-standard next hops are ignored.
+func (c *MetalnetClient) HandlePeeringRoutes(sourceVNI mb.VNI, dest mb.Destination, hop mb.NextHop, add bool) error {
 	var errStrs []string
 	ctx := context.TODO()
 
@@ -244,10 +277,10 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 	c.peeringMtx.Lock()
 	defer c.peeringMtx.Unlock()
 
-	// Find every local VNI that peers with `vni`. The incoming UPDATE was
-	// announced on `vni`; we mirror its prefix into each peering local VNI's
-	// table with `vni` as the next-hop (t_vni).
-	peeringLocalVnis := c.metalnetCache.GetPeeringVnis(uint32(vni))
+	// Find every local VNI that peers with `sourceVNI`. The incoming UPDATE was
+	// announced on `sourceVNI`; we mirror its prefix into each peering local VNI's
+	// table with `sourceVNI` as the next-hop (t_vni).
+	peeringLocalVnis := c.metalnetCache.GetPeeringVnis(uint32(sourceVNI))
 
 	for _, localVNI := range peeringLocalVnis.UnsortedList() {
 		// The local VNI must have a dpdk route table (i.e., host an interface).
@@ -258,29 +291,15 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 		}
 		if !vniAvail.Spec.InUse {
 			c.log.V(1).Info("Skipping peer route update for unavailable local VNI",
-				"localVNI", localVNI, "sourceVNI", vni, "prefix", dest.Prefix, "add", add,
+				"localVNI", localVNI, "sourceVNI", sourceVNI, "prefix", dest.Prefix, "add", add,
 			)
 			continue
 		}
 
 		if add {
 			// Prefix policy applies to additions only, not withdrawals.
-			peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
-			addRoute := true
-			if ok {
-				if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
-					addRoute = false
-					advertised := dest.Prefix.Masked()
-					for _, p := range allowed {
-						if p.Contains(advertised.Addr()) && p.Bits() <= advertised.Bits() {
-							addRoute = true
-							break
-						}
-					}
-				}
-			}
-			if addRoute {
-				if err := c.addLocalRoute(vni, mb.VNI(localVNI), dest, hop); err != nil {
+			if c.isPeeringRouteAllowed(localVNI, uint32(sourceVNI), dest.Prefix) {
+				if err := c.addLocalRoute(sourceVNI, mb.VNI(localVNI), dest, hop); err != nil {
 					errStrs = append(errStrs, err.Error())
 				}
 			}
@@ -293,7 +312,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			if err != nil {
 				errStrs = append(errStrs, fmt.Sprintf(
 					"error listing local vni %d routes; cannot remove peering route %s via remote vni %d, next hop %s: %v",
-					localVNI, dest.Prefix, vni, hop.TargetAddress, err,
+					localVNI, dest.Prefix, sourceVNI, hop.TargetAddress, err,
 				))
 				continue
 			}
@@ -303,7 +322,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 				if route.Spec.Prefix != nil &&
 					*route.Spec.Prefix == dest.Prefix &&
 					route.Spec.NextHop != nil &&
-					route.Spec.NextHop.VNI == uint32(vni) {
+					route.Spec.NextHop.VNI == uint32(sourceVNI) {
 					importedFromPeer = true
 					break
 				}
@@ -315,7 +334,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 				continue
 			}
 
-			if err := c.removeLocalRoute(vni, mb.VNI(localVNI), dest, hop); err != nil {
+			if err := c.removeLocalRoute(sourceVNI, mb.VNI(localVNI), dest, hop); err != nil {
 				errStrs = append(errStrs, err.Error())
 			}
 		}
@@ -403,6 +422,39 @@ func (c *MetalnetClient) RemoveRoute(vni mb.VNI, dest mb.Destination, hop mb.Nex
 		return errors.New(strings.Join(errStrs, "\n"))
 	}
 
+	return nil
+}
+
+// CleanupNotAllowedPeeringRoutes removes routes imported into localVNI from
+// source VNI peeredVNI that no longer match the current prefix policy. It
+// preserves allowed routes and the peering cache. The caller must update the
+// prefix policy before calling this method and replay peeredVNI afterward to
+// import newly eligible routes.
+func (c *MetalnetClient) CleanupNotAllowedPeeringRoutes(localVNI, peeredVNI uint32) error {
+	c.peeringMtx.Lock()
+	defer c.peeringMtx.Unlock()
+
+	ctx := context.TODO()
+	routes, err := c.dpdk.ListRoutes(ctx, localVNI, dpdkerrors.Ignore(dpdkerrors.NO_VNI))
+	if err != nil {
+		return fmt.Errorf("error listing dpdk routes for vni %d: %w", localVNI, err)
+	}
+
+	for _, route := range routes.Items {
+		if route.Spec.Prefix == nil || route.Spec.NextHop == nil ||
+			route.Spec.NextHop.VNI != peeredVNI ||
+			c.isPeeringRouteAllowed(localVNI, peeredVNI, *route.Spec.Prefix) {
+			continue
+		}
+		if _, err := c.dpdk.DeleteRoute(
+			ctx,
+			localVNI,
+			route.Spec.Prefix,
+			dpdkerrors.Ignore(dpdkerrors.NO_VNI, dpdkerrors.ROUTE_NOT_FOUND, dpdkerrors.ROUTE_BAD_PORT),
+		); err != nil {
+			return fmt.Errorf("error deleting disallowed route %s in vni %d via %d: %w", route.Spec.Prefix, localVNI, peeredVNI, err)
+		}
+	}
 	return nil
 }
 

@@ -3067,6 +3067,16 @@ func (r *replayTrackingRouteUtil) GetRoutesForVni(ctx context.Context, vni mb.VN
 
 func networkReconcileWithRouteUtil(ctx context.Context, network metalnetv1alpha1.Network, routeUtil metalbond.RouteUtil) error {
 	GinkgoHelper()
+	return networkReconcileWithClients(ctx, network, routeUtil, metalnetMBClient)
+}
+
+func networkReconcileWithClients(
+	ctx context.Context,
+	network metalnetv1alpha1.Network,
+	routeUtil metalbond.RouteUtil,
+	metalnetMBClient *metalbond.MetalnetClient,
+) error {
+	GinkgoHelper()
 
 	reconciler := &NetworkReconciler{
 		Client:            k8sClient,
