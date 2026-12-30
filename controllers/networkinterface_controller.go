@@ -142,7 +142,14 @@ func NetIPAddrPrefix(addr netip.Addr) netip.Prefix {
 func (r *NetworkInterfaceReconciler) isValidIPConfiguration(ips []metalnetv1alpha1.IP, ipFamilies []corev1.IPFamily) (bool, error) {
 	var ipv4Count, ipv6Count int
 
-	for _, ip := range ips {
+	if len(ips) != len(ipFamilies) {
+		return false, fmt.Errorf("number of IPs must match number of IP families")
+	}
+
+	for i, ip := range ips {
+		if ip.Family() != ipFamilies[i] {
+			return false, fmt.Errorf("IP address at index %d does not match IP family %s", i, ipFamilies[i])
+		}
 		if ip.Is4() {
 			ipv4Count++
 		} else if ip.Is6() {
