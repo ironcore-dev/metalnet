@@ -43,9 +43,10 @@ import (
 )
 
 const (
-	networkInterfaceFinalizer = "networking.metalnet.ironcore.dev/networkInterface"
-	defaultFirewallRulePrio   = 100
-	defaultFirewallRulePrefix = "0.0.0.0/0"
+	networkInterfaceFinalizer     = "networking.metalnet.ironcore.dev/networkInterface"
+	defaultFirewallRulePrio       = 100
+	defaultFirewallRuleIPv4Prefix = "0.0.0.0/0"
+	defaultFirewallRuleIPv6Prefix = "::/0"
 )
 
 func getIP(ipFamily corev1.IPFamily, ipFamilies []corev1.IPFamily, ips []metalnetv1alpha1.IP) netip.Addr {
@@ -418,14 +419,19 @@ func (r *NetworkInterfaceReconciler) createDPDKFwRule(ctx context.Context, nic *
 		priority = uint32(*specFirewallRule.Priority)
 	}
 
+	defaultPrefix := netip.MustParsePrefix(defaultFirewallRuleIPv4Prefix)
+	if specFirewallRule.IpFamily == corev1.IPv6Protocol {
+		defaultPrefix = netip.MustParsePrefix(defaultFirewallRuleIPv6Prefix)
+	}
+
 	if specFirewallRule.SourcePrefix == nil {
-		sourcePrefix.Prefix = netip.MustParsePrefix(defaultFirewallRulePrefix)
+		sourcePrefix.Prefix = defaultPrefix
 	} else {
 		sourcePrefix.Prefix = specFirewallRule.SourcePrefix.Prefix
 	}
 
 	if specFirewallRule.DestinationPrefix == nil {
-		destPrefix.Prefix = netip.MustParsePrefix(defaultFirewallRulePrefix)
+		destPrefix.Prefix = defaultPrefix
 	} else {
 		destPrefix.Prefix = specFirewallRule.DestinationPrefix.Prefix
 	}
