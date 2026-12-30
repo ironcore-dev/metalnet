@@ -233,7 +233,15 @@ func (c *MetalnetClient) removeLocalRoute(destVni mb.VNI, vni mb.VNI, dest mb.De
 	return nil
 }
 
-func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, hop mb.NextHop, add bool) error {
+// HandlePeeringRoutes applies an announcement (add=true) or withdrawal
+// (add=false) received in source VNI sourceVNI to every local VNI peered with it.
+//
+// dest is the advertised prefix, and hop is its advertised next hop. Imported
+// routes are installed in each available local VNI with sourceVNI as the next-hop
+// VNI. Additions are filtered by each local VNI's prefix policy; withdrawals
+// remove only an identical prefix previously imported from that same source VNI.
+// Non-standard next hops are ignored.
+func (c *MetalnetClient) HandlePeeringRoutes(sourceVNI mb.VNI, dest mb.Destination, hop mb.NextHop, add bool) error {
 	var errStrs []string
 	ctx := context.TODO()
 
@@ -244,10 +252,10 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 	c.peeringMtx.Lock()
 	defer c.peeringMtx.Unlock()
 
-	// Find every local VNI that peers with `vni`. The incoming UPDATE was
-	// announced on `vni`; we mirror its prefix into each peering local VNI's
-	// table with `vni` as the next-hop (t_vni).
-	peeringLocalVnis := c.metalnetCache.GetPeeringVnis(uint32(vni))
+	// Find every local VNI that peers with `sourceVNI`. The incoming UPDATE was
+	// announced on `sourceVNI`; we mirror its prefix into each peering local VNI's
+	// table with `sourceVNI` as the next-hop (t_vni).
+	peeringLocalVnis := c.metalnetCache.GetPeeringVnis(uint32(sourceVNI))
 
 	for _, localVNI := range peeringLocalVnis.UnsortedList() {
 		// The local VNI must have a dpdk route table (i.e., host an interface).
@@ -258,7 +266,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 		}
 		if !vniAvail.Spec.InUse {
 			c.log.V(1).Info("Skipping peer route update for unavailable local VNI",
-				"localVNI", localVNI, "sourceVNI", vni, "prefix", dest.Prefix, "add", add,
+				"localVNI", localVNI, "sourceVNI", sourceVNI, "prefix", dest.Prefix, "add", add,
 			)
 			continue
 		}
@@ -268,7 +276,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			peeredPrefixes, ok := c.metalnetCache.GetPeeredPrefixes(localVNI)
 			addRoute := true
 			if ok {
-				if allowed, exists := peeredPrefixes[uint32(vni)]; exists {
+				if allowed, exists := peeredPrefixes[uint32(sourceVNI)]; exists {
 					addRoute = false
 					advertised := dest.Prefix.Masked()
 					for _, p := range allowed {
@@ -280,7 +288,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 				}
 			}
 			if addRoute {
-				if err := c.addLocalRoute(vni, mb.VNI(localVNI), dest, hop); err != nil {
+				if err := c.addLocalRoute(sourceVNI, mb.VNI(localVNI), dest, hop); err != nil {
 					errStrs = append(errStrs, err.Error())
 				}
 			}
@@ -293,7 +301,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 			if err != nil {
 				errStrs = append(errStrs, fmt.Sprintf(
 					"error listing local vni %d routes; cannot remove peering route %s via remote vni %d, next hop %s: %v",
-					localVNI, dest.Prefix, vni, hop.TargetAddress, err,
+					localVNI, dest.Prefix, sourceVNI, hop.TargetAddress, err,
 				))
 				continue
 			}
@@ -303,7 +311,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 				if route.Spec.Prefix != nil &&
 					*route.Spec.Prefix == dest.Prefix &&
 					route.Spec.NextHop != nil &&
-					route.Spec.NextHop.VNI == uint32(vni) {
+					route.Spec.NextHop.VNI == uint32(sourceVNI) {
 					importedFromPeer = true
 					break
 				}
@@ -315,7 +323,7 @@ func (c *MetalnetClient) HandlePeeringRoutes(vni mb.VNI, dest mb.Destination, ho
 				continue
 			}
 
-			if err := c.removeLocalRoute(vni, mb.VNI(localVNI), dest, hop); err != nil {
+			if err := c.removeLocalRoute(sourceVNI, mb.VNI(localVNI), dest, hop); err != nil {
 				errStrs = append(errStrs, err.Error())
 			}
 		}
